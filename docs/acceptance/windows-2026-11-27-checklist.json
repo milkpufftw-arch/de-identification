@@ -1,0 +1,260 @@
+{
+  "recorded_at": "2026-11-27 19:09 (Asia/Taipei)",
+  "record_type": "Windows x64 候選包本機互動驗收",
+  "tool_version": "1.0.0",
+  "candidate": {
+    "repository": "milkpufftw-arch/de-identification",
+    "workflow_run_id": 45927388837,
+    "workflow_run_url": "https://github.com/milkpufftw-arch/de-identification/actions/runs/45927388837",
+    "artifact_id": 15167375734,
+    "artifact_name": "Windows-x64-portable-candidate",
+    "build_commit": "4df050e343fd7a3cf082f87b9ea39652ff78612e"
+  },
+  "environment": {
+    "windows_edition": "Professional",
+    "architecture": "x64",
+    "registry_display_version": "25H2",
+    "registry_build": "26200.9974",
+    "clean_environment": "未測",
+    "standard_account_and_unelevated_token": "未測",
+    "offline_full_flow": "未測",
+    "network_event_monitoring": "未測"
+  },
+  "scope": {
+    "input": "samples/synthetic_test.pdf",
+    "synthetic_data_only": true,
+    "pages": 5,
+    "existing_findings": 18,
+    "decisions": {
+      "remove": 14,
+      "keep": 4
+    },
+    "manual_name_and_context_supplementation": "未測",
+    "complete_deidentification": false,
+    "changes": "驗收文件與操作說明更新；未修改程式、重新建置 EXE 或建立正式 Release。"
+  },
+  "summary": "預覽、逐頁輸出確認及另存流程已實際走通；原始 PDF 雜湊不變。有報告欄位與另存預設位置問題，且標準帳戶與其他未測項目仍待補驗；整包不列為全面驗收通過。",
+  "counts": {
+    "通過": 19,
+    "失敗": 2,
+    "未測": 12
+  },
+  "results": [
+    {
+      "item": "Windows ZIP SHA-256",
+      "status": "通過",
+      "evidence": "符合附帶 SHA256SUMS.txt；65,897,270 bytes。"
+    },
+    {
+      "item": "Source ZIP SHA-256",
+      "status": "通過",
+      "evidence": "符合附帶 SHA256SUMS.txt；297,343 bytes。"
+    },
+    {
+      "item": "完整解壓與相依檔案",
+      "status": "通過",
+      "evidence": "255 個 ZIP 檔案與實體檔案逐一比對大小及 SHA-256，全部一致；EXE 旁的 _internal 完整。"
+    },
+    {
+      "item": "Windows x64 架構",
+      "status": "通過",
+      "evidence": "EXE PE Machine=0x8664，PE32+ Magic=0x020B。"
+    },
+    {
+      "item": "一般方式啟動 EXE",
+      "status": "通過",
+      "evidence": "主畫面正常開啟，未出現提權提示；此項不代表已證明為標準帳戶。"
+    },
+    {
+      "item": "標準帳戶與未提升權杖",
+      "status": "未測",
+      "evidence": "GUI 程序權杖讀取遭 Win32 5 ACCESS_DENIED 拒絕；不能以沙箱 shell 權杖代替 GUI 權杖。"
+    },
+    {
+      "item": "僅用附帶合成 PDF 匯入",
+      "status": "通過",
+      "evidence": "samples/synthetic_test.pdf；共 5 頁，自動產生 18 筆候選；未匯入真實個案文件。"
+    },
+    {
+      "item": "18 筆候選人工決策",
+      "status": "通過",
+      "evidence": "沿用本次人工決策：14 筆移除、4 筆保留，0 筆待審。候選決策由使用者與代理共同完成。"
+    },
+    {
+      "item": "保留理由不可空白",
+      "status": "通過",
+      "evidence": "點選空白理由保留時，顯示至少兩個字的理由提示，該筆維持待審。"
+    },
+    {
+      "item": "原文逐頁確認門檻",
+      "status": "通過",
+      "evidence": "0 筆待審但只確認 3/5 頁時預覽仍停用；補勾第 4、3 頁後達 5/5，預覽啟用。"
+    },
+    {
+      "item": "產生預覽與重新檢查",
+      "status": "通過",
+      "evidence": "實際開啟原文／輸出雙欄預覽，顯示重新檢查已通過。"
+    },
+    {
+      "item": "輸出逐頁確認門檻",
+      "status": "通過",
+      "evidence": "未完成五頁輸出確認時另存停用；第 5 頁完成確認後另存啟用。"
+    },
+    {
+      "item": "實際另存 PDF 與 JSON",
+      "status": "通過",
+      "evidence": "使用中性檔名 candidate-ui-test.pdf；成功產生 PDF 與 JSON。後續改存桌面專案資料夾 synthetic-reviewed-001.pdf 與同名 report.json 也成功，PDF 雜湊與先前輸出相同，符合 JSON。"
+    },
+    {
+      "item": "另存預設目的地",
+      "status": "失敗",
+      "evidence": "實際另存對話框預設在 Program Files/WindowsApps 的受保護程式資料夾；未提供可寫的使用者資料夾。使用者遇一般儲存錯誤後，改用完整桌面路徑即成功。先前失敗的實際路徑及底層錯誤碼未被程式保留，不能僅憑提示確定該次失敗的精確原因。"
+    },
+    {
+      "item": "輸出頁數及版面",
+      "status": "通過",
+      "evidence": "保留 5 頁；逐頁預覽及獨立渲染檢查。保留文字與表格未見新增裁切或重疊。"
+    },
+    {
+      "item": "指定文字實際移除",
+      "status": "通過",
+      "evidence": "13 組指定移除文字在輸出抽文中皆不存在，包括電話、兩個信箱、證號、地址與日期。"
+    },
+    {
+      "item": "指定保留內容",
+      "status": "通過",
+      "evidence": "2025年1月8日、家庭衝突、安置仍在；服務數量、分鐘及未記載語意保留。"
+    },
+    {
+      "item": "圖片移除與保留",
+      "status": "通過",
+      "evidence": "第 1 頁非識別性測試圖像保留且解碼像素雜湊一致；第 5 頁姓名／簽名示例圖像已移除，零圖片物件。"
+    },
+    {
+      "item": "輸出結構清理",
+      "status": "通過",
+      "evidence": "獨立檢查輸出零附件、註解、連結、表單／Widget；無 Info、XMP 與舊版本 Prev 參照。來源含 1 註解及 1 附件，輸出均已清除。"
+    },
+    {
+      "item": "JSON 來源中繼資料旗標",
+      "status": "失敗",
+      "evidence": "原始 PDF 具有兩個獨立解析器皆可讀到的 Author 與 Title，但應用程式檢核報告記為 false。這是來源中繼資料存在旗標的報告正確性失敗；輸出中繼資料清理仍通過。"
+    },
+    {
+      "item": "JSON 隱私與輸出雜湊",
+      "status": "通過",
+      "evidence": "未找到測試原文、保留理由或絕對路徑；output_sha256 符合實際輸出，final_pages_reviewed=true，決策數量符合。"
+    },
+    {
+      "item": "原始合成 PDF 保護",
+      "status": "通過",
+      "evidence": "驗收前後 SHA-256 相同；未以原檔路徑另存。"
+    },
+    {
+      "item": "人工搜尋姓名與機構補查",
+      "status": "未測",
+      "evidence": "本次沿用現有 18 筆候選，未新增姓名、別名、學校、法院與間接識別組合；輸出仍含這些合成測試內容。"
+    },
+    {
+      "item": "手動框選操作",
+      "status": "未測",
+      "evidence": "雖可看到框選選項，本次未完整執行拖曳框選及後續移除流程。"
+    },
+    {
+      "item": "代碼替換、過長代碼阻擋",
+      "status": "未測",
+      "evidence": "本次操作涵蓋移除與保留，未執行代碼替換或其長度邊界。"
+    },
+    {
+      "item": "重疊移除範圍阻擋",
+      "status": "未測",
+      "evidence": "未建立重疊候選以實際驗證。"
+    },
+    {
+      "item": "原檔及其他既有檔名防覆寫",
+      "status": "未測",
+      "evidence": "已驗證原檔雜湊不變，但未嘗試覆寫原檔或其他既有檔案。"
+    },
+    {
+      "item": "乾淨 Windows 10／11 環境",
+      "status": "未測",
+      "evidence": "目前為既有使用環境，並非沒有 Python／開發工具的乾淨虛擬機。"
+    },
+    {
+      "item": "斷網完整流程",
+      "status": "未測",
+      "evidence": "未移除網卡或關閉網路介面。"
+    },
+    {
+      "item": "DNS／TCP／UDP 連線監測",
+      "status": "未測",
+      "evidence": "未建立隔離測試網段或完整程序網路事件擷取，不能宣稱已驗證零連線。"
+    },
+    {
+      "item": "例外 PDF 與處理上限",
+      "status": "未測",
+      "evidence": "僅使用附帶合成 PDF；未測掃描、加密、簽章、損壞、表單等其他樣本。"
+    },
+    {
+      "item": "加密代碼庫",
+      "status": "未測",
+      "evidence": "未建立或開啟代碼庫，未測錯誤密碼及跨次代碼一致性。"
+    },
+    {
+      "item": "重開與離線授權資訊",
+      "status": "未測",
+      "evidence": "未完成關窗重開、離線查看授權等獨立驗收。"
+    }
+  ],
+  "hashes": {
+    "Windows ZIP": "66786bb59126327055c324f4647839f6e27fc1501de37a37e30e030ee33dc165",
+    "Source ZIP": "ad47831e268a1d676261f74ac1712ea7f8a3a8393c1dd6039fdb3fb9a64184ba",
+    "原始 PDF：驗收前": "8278d928e64d0e347996fe32ef92bcda65fdfd0be5ce0c4a7388cd755665d9b2",
+    "原始 PDF：驗收後": "8278d928e64d0e347996fe32ef92bcda65fdfd0be5ce0c4a7388cd755665d9b2",
+    "另存 PDF": "a9db1d87dccfd97c84d18eab68bf66329b048447d81b8a3de0cf89a4921eecd9"
+  },
+  "independent_output_checks": {
+    "source_hash_unchanged": true,
+    "output_hash_matches_audit_json": true,
+    "five_pages_preserved": true,
+    "selected_text_removed": true,
+    "selected_kept_text_present": true,
+    "page1_nonidentifying_image_retained": true,
+    "page5_identifying_image_removed": true,
+    "output_has_no_attachments": true,
+    "output_has_no_annotations": true,
+    "output_has_no_links": true,
+    "output_has_no_forms_or_widgets": true,
+    "output_has_no_document_info_or_xmp": true,
+    "output_has_no_previous_revision_reference": true,
+    "audit_json_has_no_tested_raw_text_reasons_or_paths": true,
+    "audit_json_records_final_page_review": true,
+    "audit_json_decision_counts_match_ui": true
+  },
+  "known_issues": [
+    {
+      "id": "save-default-location",
+      "status": "失敗",
+      "observed": "另存對話框起始資料夾為 Program Files/WindowsApps 內的受保護程式資料夾；程式未指定可寫的使用者輸出資料夾。",
+      "workaround": "選擇有寫入權限的桌面或文件資料夾，以新的中性檔名另存；確認 PDF 與同名 .report.json 皆存在。",
+      "recovery_verified": true,
+      "limit": "先前失敗的實際目的路徑及底層錯誤碼未被保留；無法僅憑概括訊息判定該次錯誤的精確原因。"
+    },
+    {
+      "id": "source-metadata-report-flag",
+      "status": "失敗",
+      "field": "cleanup.metadata_present_in_source",
+      "expected": true,
+      "actual": false,
+      "evidence": "pypdf 與 PDFium 均能讀到原始合成 PDF 的 Author、Title；輸出中繼資料則為空。",
+      "output_metadata_cleanup": "通過",
+      "probable_cause_inference": "最新增量 trailer 省略 /Info，並以 /Prev 指向含 /Info 的舊 trailer；可能為解析器繼承處理差異，尚未直接在候選包內重現 PyMuPDF 的判斷。"
+    }
+  ],
+  "evidence_boundaries": [
+    "GUI 匯入、候選決策、逐頁原文與輸出確認、預覽及另存為實際互動操作。",
+    "輸出文字、圖片、PDF 結構、中繼資料與雜湊另以獨立工具查核。",
+    "切頁與決策撤銷確認的原因另經封裝原始碼靜態查核；不將靜態查核列為未執行互動項目的通過證據。",
+    "先前 GitHub Actions 的 Windows Server 2022 防火牆隔離結果另見 test-results.md；本次本機驗收未執行斷網或連線事件監測。"
+  ]
+}
