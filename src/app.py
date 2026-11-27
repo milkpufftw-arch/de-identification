@@ -1,0 +1,763 @@
+"""Qt desktop workflow for local PDF review and redaction."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import pymupdf as fitz
+from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from shiboken6 import delete
+
+from engine import Session, ReviewError, VERSION, save_reviewed
+from limits import limit_process_memory, pdf_operation
+from storage import local_path
+from vault import Vault, VaultError
+
+PRODUCT_NAME = "社工文件本機去識別化工具"
+DECISIONS = {"pending": "待審", "remove": "移除／替換", "keep": "保留"}
+COLORS = {"pending": "#ac5b00", "remove": "#b42328", "keep": "#206442"}
+FILE_DIALOG_OPTIONS = (
+    QFileDialog.Option.DontUseNativeDialog
+    | QFileDialog.Option.DontResolveSymlinks
+    | QFileDialog.Option.DontConfirmOverwrite
+)
+SYNTHETIC_SAMPLE_SHA256 = "8278d928e64d0e347996fe32ef92bcda65fdfd0be5ce0c4a7388cd755665d9b2"
+SYNTHETIC_SAMPLE_SIZE = 219412
+
+
+class PageView(QGraphicsView):
+    region = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setBackgroundBrush(QColor("#e1e9ef"))
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.scale_factor = 1.35
+        self.drag_start = None
+        self.drag_item = None
+        self.manual = False
+
+    def display(self, page, findings=()):
+        self.scene().clear()
+        self.drag_start = None
+        self.drag_item = None
+        self.scale_factor = min(1.35, 1800 / max(page.rect.width, page.rect.height))
+        matrix = fitz.Matrix(self.scale_factor, self.scale_factor)
+        with pdf_operation():
+            pixmap = page.get_pixmap(
+                matrix=matrix, colorspace=fitz.csRGB, alpha=False, annots=False
+            )
+        image = QImage(
+            pixmap.samples,
+            pixmap.width,
+            pixmap.height,
+            pixmap.stride,
+            QImage.Format.Format_RGB888,
+        ).copy()
+        self.scene().addPixmap(QPixmap.fromImage(image))
+        self.scene().setSceneRect(0, 0, pixmap.width, pixmap.height)
+        for finding in findings:
+            pen = QPen(QColor(COLORS[finding.decision]), 1.5)
+            for rect in finding.rects:
+                x0, y0, x1, y1 = (value * self.scale_factor for value in rect)
+                self.scene().addRect(QRectF(x0, y0, x1 - x0, y1 - y0), pen)
+        self.fit_width()
+
+    def fit_width(self):
+        width = self.scene().sceneRect().width()
+        if width > 0:
+            self.resetTransform()
+            factor = max(0.05, (self.viewport().width() - 8) / width)
+            self.scale(factor, factor)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_width()
+
+    def mousePressEvent(self, event):
+        if self.manual and event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = self.mapToScene(event.position().toPoint())
+            self.drag_item = self.scene().addRect(
+                QRectF(self.drag_start, self.drag_start), QPen(QColor("#b00020"), 2)
+            )
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.drag_item is not None:
+            point = self.mapToScene(event.position().toPoint())
+            self.drag_item.setRect(QRectF(self.drag_start, point).normalized())
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.drag_item is None:
+            super().mouseReleaseEvent(event)
+            return
+        point = self.mapToScene(event.position().toPoint())
+        rect = QRectF(self.drag_start, point).normalized().intersected(self.sceneRect())
+        self.scene().removeItem(self.drag_item)
+        self.drag_start = None
+        self.drag_item = None
+        if rect.width() > 3 and rect.height() > 3:
+            self.region.emit([
+                value / self.scale_factor
+                for value in (rect.left(), rect.top(), rect.right(), rect.bottom())
+            ])
+
+
+class FinalPreview(QDialog):
+    def __init__(self, source, result, parent):
+        super().__init__(parent)
+        self.setWindowTitle("確認處理前後內容")
+        self.resize(1220, 800)
+        self.source = source
+        self.output_doc = result
+        self.checked = set()
+        self.page = 0
+
+        layout = QVBoxLayout(self)
+        heading = QLabel("重新檢查已通過。請核對左側原始頁面與右側輸出頁面，逐頁確認後才能另存。")
+        heading.setWordWrap(True)
+        layout.addWidget(heading)
+        split = QSplitter()
+        self.left = PageView()
+        self.right = PageView()
+        for title, view in (("原始頁面", self.left), ("輸出頁面", self.right)):
+            panel = QWidget()
+            pane = QVBoxLayout(panel)
+            pane.addWidget(QLabel(title))
+            pane.addWidget(view)
+            split.addWidget(panel)
+            split.setStretchFactor(split.count() - 1, 1)
+        layout.addWidget(split)
+
+        row = QHBoxLayout()
+        self.prev = QPushButton("上一頁")
+        self.next = QPushButton("下一頁")
+        self.label = QLabel()
+        self.check = QCheckBox("本頁輸出已確認")
+        self.save = QPushButton("⑤ 另存新檔")
+        self.save.setEnabled(False)
+        for control in (self.prev, self.label, self.next, self.check, self.save):
+            row.addWidget(control)
+        layout.addLayout(row)
+        self.prev.clicked.connect(lambda: self.go(-1))
+        self.next.clicked.connect(lambda: self.go(1))
+        self.check.toggled.connect(self.toggle)
+        self.save.clicked.connect(self.accept)
+        self.refresh()
+
+    def go(self, offset):
+        self.page = min(max(0, self.page + offset), len(self.output_doc) - 1)
+        self.refresh()
+
+    def toggle(self, checked):
+        if checked:
+            self.checked.add(self.page)
+        else:
+            self.checked.discard(self.page)
+        self.save.setEnabled(len(self.checked) == len(self.output_doc))
+
+    def accept(self):
+        if len(self.checked) == len(self.output_doc):
+            super().accept()
+
+    def refresh(self):
+        self.left.display(self.source[self.page])
+        self.right.display(self.output_doc[self.page])
+        self.label.setText(f"{self.page + 1} / {len(self.output_doc)}")
+        self.prev.setEnabled(self.page > 0)
+        self.next.setEnabled(self.page + 1 < len(self.output_doc))
+        with QSignalBlocker(self.check):
+            self.check.setChecked(self.page in self.checked)
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.session = None
+        self.page = 0
+        self.vault = None
+        self.vault_folders = set()
+        self.setWindowTitle(f"{PRODUCT_NAME} {VERSION}")
+        self.resize(1230, 820)
+
+        help_menu = self.menuBar().addMenu("說明")
+        help_menu.addAction("關於與授權").triggered.connect(self.show_about)
+        help_menu.addAction("關於 Qt").triggered.connect(lambda: QMessageBox.aboutQt(self))
+
+        center = QWidget()
+        self.setCentralWidget(center)
+        layout = QVBoxLayout(center)
+        title = QLabel(PRODUCT_NAME)
+        title.setObjectName("productTitle")
+        layout.addWidget(title)
+        note = QLabel(
+            "請先用虛構資料試用。本工具輔助遮蔽及代碼化，無法保證匿名或符合法規。"
+            "提供文件給第三方前，仍須經社工及機構審核。"
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        toolbar = QHBoxLayout()
+        self.open_btn = QPushButton("① 匯入 PDF")
+        self.vault_btn = QPushButton("開啟／建立加密代碼庫")
+        self.lock_btn = QPushButton("鎖定代碼庫")
+        toolbar.addWidget(self.open_btn)
+        toolbar.addStretch()
+        toolbar.addWidget(self.vault_btn)
+        toolbar.addWidget(self.lock_btn)
+        layout.addLayout(toolbar)
+        self.status = QLabel("請匯入隨附的虛構範例 PDF，匯入後會自動執行規則掃描。")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        split = QSplitter()
+        split.addWidget(self.create_page_panel())
+        split.addWidget(self.create_candidate_panel())
+        split.setSizes([580, 640])
+        layout.addWidget(split, 1)
+
+        self.export_btn = QPushButton("④ 產生預覽與重新檢查")
+        layout.addWidget(self.export_btn)
+        self.open_btn.clicked.connect(self.open_file)
+        self.vault_btn.clicked.connect(self.open_vault)
+        self.lock_btn.clicked.connect(self.lock_vault)
+        self.export_btn.clicked.connect(self.export)
+        self.refresh_controls()
+
+        self.setStyleSheet(
+            "QMainWindow { background: #f4f7fa; }"
+            "QLabel#productTitle { font-size: 24px; font-weight: 700; color: #183d53; }"
+            "QPushButton { padding: 6px; }"
+            "QLineEdit { padding: 5px; }"
+            "QCheckBox { padding: 4px; }"
+        )
+
+    def create_page_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        nav = QHBoxLayout()
+        self.prev = QPushButton("上一頁")
+        self.next = QPushButton("下一頁")
+        self.page_label = QLabel("0 / 0")
+        for control in (self.prev, self.page_label, self.next):
+            nav.addWidget(control)
+        layout.addLayout(nav)
+
+        self.view = PageView()
+        layout.addWidget(self.view, 1)
+        self.manual = QCheckBox("框選區域")
+        self.page_check = QCheckBox("本頁全文已複核")
+        controls = QHBoxLayout()
+        controls.addWidget(self.manual)
+        controls.addWidget(self.page_check)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        self.prev.clicked.connect(lambda: self.go(-1))
+        self.next.clicked.connect(lambda: self.go(1))
+        self.manual.toggled.connect(self.set_manual)
+        self.page_check.toggled.connect(self.review_page)
+        self.view.region.connect(self.add_region)
+        return panel
+
+    def create_candidate_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.addWidget(QLabel("② 規則掃描與候選清單"))
+        legend = QLabel("橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
+        legend.setWordWrap(True)
+        layout.addWidget(legend)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["頁", "類型", "判讀", "原文／區域", "狀態"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for column, width in ((0, 36), (1, 108), (2, 95), (4, 88)):
+            self.table.setColumnWidth(column, width)
+        layout.addWidget(self.table, 1)
+
+        layout.addWidget(QLabel("③ 人工補充與審核"))
+        reminder = QLabel(
+            "請補查姓名、別名、學校、機構與地點。關係、特定事件及罕見資訊組合仍須人工檢查。"
+            "圖片沒有文字辨識，請查看圖片內文字與人物。"
+        )
+        reminder.setWordWrap(True)
+        layout.addWidget(reminder)
+
+        search = QHBoxLayout()
+        self.term = QLineEdit()
+        self.term.setAccessibleName("搜尋詞")
+        self.term.setPlaceholderText("輸入姓名、校名或其他原文")
+        self.term.setMaxLength(500)
+        self.add_btn = QPushButton("搜尋全文並加入候選")
+        search.addWidget(self.term)
+        search.addWidget(self.add_btn)
+        layout.addLayout(search)
+        self.search_status = QLabel()
+        self.search_status.setWordWrap(True)
+        self.search_status.hide()
+        layout.addWidget(self.search_status)
+
+        self.original = QPlainTextEdit()
+        self.original.setAccessibleName("選取候選的原文與來源")
+        self.original.setReadOnly(True)
+        self.original.setMaximumHeight(82)
+        self.original.setPlaceholderText("選取候選以檢視原文與來源")
+        layout.addWidget(self.original)
+        self.replacement = QLineEdit()
+        self.replacement.setAccessibleName("替換文字")
+        self.replacement.setPlaceholderText("替換文字，例如 P001。留空即移除。")
+        self.replacement.setMaxLength(60)
+        layout.addWidget(self.replacement)
+        self.reason = QLineEdit()
+        self.reason.setAccessibleName("保留理由")
+        self.reason.setPlaceholderText("保留理由僅供本次審核，報告不會收錄")
+        self.reason.setMaxLength(300)
+        layout.addWidget(self.reason)
+
+        actions = QHBoxLayout()
+        self.accept_btn = QPushButton("接受移除／替換")
+        self.keep_btn = QPushButton("保留並註記")
+        self.reset_btn = QPushButton("改回待審")
+        self.code_btn = QPushButton("取得人物代碼")
+        for control in (self.accept_btn, self.keep_btn, self.reset_btn, self.code_btn):
+            actions.addWidget(control)
+        layout.addLayout(actions)
+
+        self.table.itemSelectionChanged.connect(self.select)
+        self.accept_btn.clicked.connect(lambda: self.decide("remove"))
+        self.keep_btn.clicked.connect(lambda: self.decide("keep"))
+        self.reset_btn.clicked.connect(lambda: self.decide("pending"))
+        self.code_btn.clicked.connect(self.get_code)
+        self.add_btn.clicked.connect(self.add_term)
+        self.term.returnPressed.connect(self.add_term)
+        return panel
+
+    def show_about(self):
+        QMessageBox.about(
+            self,
+            "關於與授權",
+            f"{PRODUCT_NAME} {VERSION}\n\n"
+            "本程式依 GNU Affero General Public License 第 3 版（AGPLv3）授權，"
+            "在法律允許範圍內不提供擔保。"
+            "授權全文、對應原始碼與建置資訊請見發行版的 "
+            "LICENSE、THIRD_PARTY_NOTICES.md 與 README.md。",
+        )
+
+    def error(self, message):
+        QMessageBox.warning(self, "需要處理", message)
+
+    def guarded(self, action):
+        try:
+            return action()
+        except (ReviewError, VaultError) as error:
+            self.error(str(error))
+        except Exception:
+            self.error("操作未完成（E-APP）。請檢查檔案權限、格式及可用空間。")
+
+    def open_file(self):
+        if self.session and QMessageBox.question(
+            self, "切換文件", "切換會清除未輸出的審核結果。確定切換？"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "匯入本機 PDF", "", "PDF 文件 (*.pdf)", options=FILE_DIALOG_OPTIONS
+        )
+        if path:
+            self.guarded(lambda: self.load(path))
+
+    def load(self, path):
+        with pdf_operation():
+            session = Session(path)
+        if self.session:
+            self.session.close()
+        self.session = session
+        self.page = 0
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+        self.clear_editor()
+        self.term.clear()
+        self.search_status.hide()
+        self.manual.setChecked(False)
+        self.refresh_table()
+        self.render()
+
+    def clear_editor(self):
+        self.original.clear()
+        self.replacement.clear()
+        self.reason.clear()
+
+    def refresh_controls(self):
+        has_session = self.session is not None
+        can_edit = has_session and not self.session.blockers
+        selected = can_edit and self.table.currentRow() >= 0
+        for control in (self.manual, self.page_check, self.term, self.add_btn):
+            control.setEnabled(can_edit)
+        for control in (self.replacement, self.reason, self.accept_btn, self.keep_btn, self.reset_btn):
+            control.setEnabled(selected)
+        self.lock_btn.setEnabled(self.vault is not None)
+        self.code_btn.setEnabled(selected and self.vault is not None)
+        self.prev.setEnabled(has_session and self.page > 0)
+        self.next.setEnabled(has_session and self.page + 1 < len(self.session.doc))
+        self.export_btn.setEnabled(False)
+        if not has_session:
+            return
+        session = self.session
+        n_pages = len(session.doc)
+        pending = sum(finding.decision == "pending" for finding in session.findings)
+        reviewed = len(session.page_reviewed)
+        self.export_btn.setEnabled(can_edit and pending == 0 and reviewed == n_pages)
+        if session.blockers:
+            self.status.setText("此 PDF 可檢視，禁止匯出。\n" + "\n".join(session.blockers))
+        else:
+            self.status.setText(
+                f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
+                f"全文已複核 {reviewed} / {n_pages} 頁。"
+            )
+
+    def refresh_table(self):
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(len(self.session.findings))
+            for row, finding in enumerate(self.session.findings):
+                fields = (
+                    str(finding.page + 1),
+                    finding.kind,
+                    finding.confidence,
+                    finding.text,
+                    DECISIONS[finding.decision],
+                )
+                for column, field in enumerate(fields):
+                    item = QTableWidgetItem(field)
+                    if column == 4:
+                        item.setForeground(QColor(COLORS[finding.decision]))
+                    self.table.setItem(row, column, item)
+        self.refresh_controls()
+
+    def render(self):
+        if not self.session:
+            return
+        page = self.session.doc[self.page]
+        findings = (finding for finding in self.session.findings if finding.page == self.page)
+        self.view.display(page, findings if not self.session.blockers else ())
+        self.page_label.setText(f"{self.page + 1} / {len(self.session.doc)}")
+        with QSignalBlocker(self.page_check):
+            self.page_check.setChecked(self.page in self.session.page_reviewed)
+        self.refresh_controls()
+
+    def set_manual(self, enabled):
+        self.view.manual = enabled
+        self.view.viewport().setCursor(
+            Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
+        )
+
+    def go(self, offset):
+        if self.session:
+            self.page = min(max(0, self.page + offset), len(self.session.doc) - 1)
+            with QSignalBlocker(self.table):
+                self.table.clearSelection()
+                self.table.setCurrentCell(-1, -1)
+            self.clear_editor()
+            self.guarded(self.render)
+
+    def review_page(self, checked):
+        if checked:
+            self.session.page_reviewed.add(self.page)
+        else:
+            self.session.page_reviewed.discard(self.page)
+        self.refresh_controls()
+
+    def select(self):
+        row = self.table.currentRow()
+        if not self.session or row < 0:
+            self.clear_editor()
+            self.refresh_controls()
+            return
+        finding = self.session.findings[row]
+        self.page = finding.page
+        self.original.setPlainText(f"{finding.text}\n來源：{finding.source}")
+        self.replacement.setText(finding.replacement)
+        self.reason.setText(finding.reason)
+        self.guarded(self.render)
+        if finding.rects and not self.session.blockers:
+            x0, y0, x1, y1 = finding.rects[0]
+            scale = self.view.scale_factor / 2
+            self.view.centerOn((x0 + x1) * scale, (y0 + y1) * scale)
+
+    def decide(self, state):
+        row = self.table.currentRow()
+        if not self.session or row < 0:
+            return
+
+        def action():
+            self.session.decide(row, state, self.replacement.text(), self.reason.text())
+            self.refresh_table()
+            self.select()
+
+        self.guarded(action)
+
+    def add_term(self):
+        if not self.session or self.session.blockers:
+            return
+
+        def action():
+            previous_count = len(self.session.findings)
+            added = self.session.add_term(self.term.text())
+            if added:
+                for finding in self.session.findings[previous_count:]:
+                    self.session.page_reviewed.discard(finding.page)
+                self.refresh_table()
+                self.table.setCurrentCell(previous_count, 0)
+                self.term.clear()
+            self.search_status.setText(
+                f"已加入 {added} 個位置，可逐筆決定。"
+                if added else "沒有找到新位置。可確認搜尋詞，或在頁面上框選。"
+            )
+            self.search_status.show()
+
+        self.guarded(action)
+
+    def add_region(self, rect):
+        if not self.session or self.session.blockers:
+            return
+
+        def action():
+            with pdf_operation():
+                self.session.add_region(self.page, rect)
+            self.session.page_reviewed.discard(self.page)
+            self.refresh_table()
+            self.table.setCurrentCell(len(self.session.findings) - 1, 0)
+
+        self.guarded(action)
+
+    def open_vault(self):
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self,
+            "加密人物代碼庫",
+            "開啟既有代碼庫？選「否」可建立新庫。"
+            "請使用本機、未同步且與輸出文件分開的資料夾。",
+            buttons.Yes | buttons.No | buttons.Cancel,
+        )
+        if choice == buttons.Cancel:
+            return
+        creating = choice == buttons.No
+        if creating:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "建立代碼庫", "人物代碼庫.vault", "加密代碼庫 (*.vault)",
+                options=FILE_DIALOG_OPTIONS,
+            )
+            if path and not path.lower().endswith(".vault"):
+                path += ".vault"
+        else:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "開啟代碼庫", "", "加密代碼庫 (*.vault)", options=FILE_DIALOG_OPTIONS
+            )
+        if not path:
+            return
+
+        password, confirmed = QInputDialog.getText(
+            self, "代碼庫密碼", "至少 12 字元。密碼遺失無法復原。", QLineEdit.EchoMode.Password
+        )
+        if not confirmed:
+            return
+        if creating:
+            repeated, confirmed = QInputDialog.getText(
+                self, "確認密碼", "再輸入一次密碼", QLineEdit.EchoMode.Password
+            )
+            if not confirmed:
+                return
+            if repeated != password:
+                self.error("密碼不一致。")
+                return
+        try:
+            opener = Vault.create if creating else Vault.open_existing
+            vault = opener(path, password)
+        except VaultError as error:
+            self.error(str(error))
+            return
+        except (OSError, ValueError):
+            self.error("無法解鎖或建立代碼庫（E-VAULT）。請確認密碼、檔案及寫入權限。")
+            return
+        except Exception:
+            self.error("無法解鎖或建立代碼庫（E-VAULT）。")
+            return
+        self.vault = vault
+        self.vault_folders.add(vault.path.parent)
+        self.vault_btn.setText("加密代碼庫已解鎖")
+        self.refresh_controls()
+
+    def lock_vault(self):
+        self.vault = None
+        self.vault_btn.setText("開啟／建立加密代碼庫")
+        self.refresh_controls()
+
+    def get_code(self):
+        row = self.table.currentRow()
+        if not self.vault or not self.session or row < 0:
+            return
+        finding = self.session.findings[row]
+        if finding.kind in {"圖片待審", "手動框選"}:
+            self.error("請先搜尋或新增姓名的文字候選。")
+            return
+        if QMessageBox.question(
+            self,
+            "確認人物姓名",
+            "此候選是人物姓名嗎？代碼庫以文字為索引，同名者請由人工區分。"
+            "別名可人工填入已核對的同一代碼。",
+        ) == QMessageBox.StandardButton.Yes:
+            self.guarded(lambda: self.replacement.setText(self.vault.code(finding.text)))
+
+    def export(self):
+        if not self.session:
+            return
+
+        def action():
+            with pdf_operation():
+                data, report = self.session.build()
+                result = fitz.open(stream=data, filetype="pdf")
+            with result:
+                preview = FinalPreview(self.session.doc, result, self)
+                try:
+                    accepted = preview.exec() == QDialog.DialogCode.Accepted
+                finally:
+                    delete(preview)
+            if not accepted:
+                return
+            path, _ = QFileDialog.getSaveFileName(
+                self, "另存本機新檔", "去識別化文件_001.pdf", "PDF 文件 (*.pdf)",
+                options=FILE_DIALOG_OPTIONS,
+            )
+            if not path:
+                return
+            if not path.lower().endswith(".pdf"):
+                path += ".pdf"
+            try:
+                path = local_path(path)
+            except ValueError:
+                raise ReviewError("請選擇本機可用的輸出位置。") from None
+            if path.parent in self.vault_folders:
+                raise ReviewError("請選擇與加密代碼庫不同的輸出資料夾。")
+            with pdf_operation():
+                self.session.ready()
+            report["final_pages_reviewed"] = True
+            save_reviewed(data, report, path, self.session.path)
+            QMessageBox.information(
+                self, "已另存",
+                "已另存新 PDF 與不含原文的 JSON 檢核報告。"
+                "提供給第三方前，仍須由社工及機構審核。",
+            )
+
+        self.guarded(action)
+
+    def closeEvent(self, event):
+        if self.session is not None:
+            self.session.close()
+            self.session = None
+        self.vault = None
+        event.accept()
+
+
+def self_test(app, window, sample_path, output_path):
+    """Exercise the real window with the release's synthetic sample."""
+    output = local_path(output_path)
+    output.mkdir(parents=True, exist_ok=True)
+    report = {"status": "failed", "scope": "synthetic PDF import and desktop review controls"}
+    if any(output.iterdir()):
+        return 1
+    try:
+        sample = local_path(sample_path)
+        with sample.open("rb") as file:
+            sample_bytes = file.read(SYNTHETIC_SAMPLE_SIZE + 1)
+        if hashlib.sha256(sample_bytes).hexdigest() != SYNTHETIC_SAMPLE_SHA256:
+            raise RuntimeError
+        window.load(sample)
+        app.processEvents()
+        pages = len(window.session.doc)
+        findings = len(window.session.findings)
+        if (
+            window.session.original_hash != SYNTHETIC_SAMPLE_SHA256
+            or window.session.blockers
+            or pages < 2
+            or findings == 0
+            or window.table.rowCount() != findings
+        ):
+            raise RuntimeError
+        window.next.click()
+        window.page_check.click()
+        if window.page != 1 or 1 not in window.session.page_reviewed or window.export_btn.isEnabled():
+            raise RuntimeError
+        if not window.grab().save(str(output / "packaged_ui.png")):
+            raise RuntimeError
+        report.update(status="passed", pages=pages, findings=findings)
+    except Exception:
+        report["error_code"] = "E-SELF-TEST"
+    (output / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return 0 if report["status"] == "passed" else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--self-test", nargs=2, metavar=("SYNTHETIC_PDF", "OUTPUT_DIR"))
+    args = parser.parse_args(argv)
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName(PRODUCT_NAME)
+    app.setOrganizationName("LocalOnly")
+    try:
+        limit_process_memory()
+    except (OSError, RuntimeError, ValueError):
+        if not args.self_test:
+            QMessageBox.critical(None, "無法啟動", "無法設定文件處理的記憶體上限（E-START）。")
+        app.shutdown()
+        return 1
+    if "Microsoft JhengHei UI" in QFontDatabase.families():
+        app.setFont(QFont("Microsoft JhengHei UI", 10))
+    window = Window()
+    window.show()
+    try:
+        if args.self_test:
+            return self_test(app, window, *args.self_test)
+        return app.exec()
+    finally:
+        try:
+            window.close()
+            delete(window)
+        finally:
+            app.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

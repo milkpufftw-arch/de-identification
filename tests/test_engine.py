@@ -1,0 +1,337 @@
+"""PDF review regression cases using only generated data."""
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import pymupdf as fitz
+from pypdf import PdfReader
+from pypdf.generic import NullObject
+
+from engine import ReviewError, Session, save_reviewed
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.source = self.root / "synthetic.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((50, 80), "Alias Example  case@example.invalid  0900-000-000")
+            page.insert_text((50, 120), "Services: 2 visits, 60 minutes.")
+            page.add_text_annot((300, 300), "PRIVATE_ANNOTATION")
+            page.insert_link(
+                {"kind": fitz.LINK_URI, "from": fitz.Rect(50, 105, 92, 120), "uri": "https://example.invalid/"}
+            )
+            doc.set_metadata({"author": "PRIVATE_AUTHOR"})
+            doc.set_xml_metadata("<private>PRIVATE_XML</private>")
+            doc.embfile_add("private.txt", b"PRIVATE_ATTACHMENT")
+            doc.save(self.source)
+
+    def session(self, path=None):
+        session = Session(path or self.source)
+        self.addCleanup(session.close)
+        return session
+
+    def decision(self, session, text, state="remove", replacement="", reason=""):
+        index = next(i for i, item in enumerate(session.findings) if item.text == text)
+        session.decide(index, state, replacement, reason)
+
+    def reviewed(self):
+        session = self.session()
+        session.add_term("Alias Example")
+        for index in range(len(session.findings)):
+            session.decide(index, "remove")
+        session.page_reviewed.update(range(len(session.doc)))
+        return session
+
+    def variant(self, name, change, **save_options):
+        result = self.root / (name + ".pdf")
+        with fitz.open(self.source) as doc:
+            change(doc)
+            doc.save(result, **save_options)
+        return result
+
+    def test_rules_and_format_checks(self):
+        result = self.root / "rules.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((55, 65), "case@example.invalid  0900-000-000  2024/02/29  2025/02/29")
+            page.insert_text((55, 100), "A100000001  A100000002  A800000005  AB00000000")
+            page.insert_text((55, 135), "虛構縣示例區測試路999號。個案編號：DEMO-42", fontname="china-t")
+            page.insert_text((55, 170), "民國100年2月30日。家庭暴力需要人工審核。", fontname="china-t")
+            doc.save(result)
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        findings = {item.text: (item.kind, item.confidence) for item in session.findings}
+        self.assertEqual(findings["case@example.invalid"], ("電子郵件", "符合格式"))
+        self.assertEqual(findings["0900-000-000"], ("電話", "符合格式"))
+        self.assertEqual(findings["2024/02/29"], ("日期提示", "符合格式"))
+        self.assertEqual(findings["2025/02/29"], ("日期提示", "待確認"))
+        self.assertEqual(findings["民國100年2月30日"], ("日期提示", "待確認"))
+        self.assertEqual(findings["A100000001"], ("證號格式候選", "符合格式"))
+        self.assertEqual(findings["A100000002"], ("證號格式候選", "待確認"))
+        self.assertEqual(findings["A800000005"], ("證號格式候選", "符合格式"))
+        self.assertEqual(findings["AB00000000"], ("證號格式候選", "待確認"))
+        self.assertEqual(findings["虛構縣示例區測試路999號"], ("地址線索", "需人工審核"))
+        self.assertEqual(findings["DEMO-42"], ("服務識別碼", "需人工審核"))
+        self.assertEqual(findings["家庭暴力"], ("敏感資訊提示", "需人工審核"))
+        self.assertTrue(all(item.decision == "pending" for item in session.findings))
+
+    def test_repeated_chinese_manual_name_reviewed_per_occurrence(self):
+        result = self.root / "repeated.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((55, 65), "測試林雨禾首次會談。測試林雨禾再次會談。", fontname="china-t")
+            page = doc.new_page()
+            page.insert_text((55, 65), "模擬課程又見測試林雨禾示範。", fontname="china-t")
+            doc.save(result)
+        session = self.session(result)
+        self.assertEqual(session.add_term("測試林雨禾"), 3)
+        self.assertEqual(session.add_term("測試林雨禾"), 0)
+        self.assertEqual([item.page for item in session.findings], [0, 0, 1])
+        self.assertNotEqual(session.findings[0].rects, session.findings[1].rects)
+        session.decide(0, "remove", "P001")
+        session.decide(1, "keep", reason="測試獨立保留")
+        session.decide(2, "remove")
+        session.page_reviewed.update((0, 1))
+        data, report = session.build()
+        for page, expected in zip(PdfReader(io.BytesIO(data)).pages, (1, 0)):
+            self.assertEqual(page.extract_text().count("測試林雨禾"), expected)
+        self.assertIn("P001", PdfReader(io.BytesIO(data)).pages[0].extract_text())
+        self.assertNotIn("測試獨立保留", json.dumps(report, ensure_ascii=False))
+
+    def test_pending_and_page_review_blocks(self):
+        session = self.session()
+        with self.assertRaisesRegex(ReviewError, "尚未決定"):
+            session.build()
+        for index in range(len(session.findings)):
+            session.decide(index, "keep", reason="虛構測試")
+        with self.assertRaisesRegex(ReviewError, "逐頁"):
+            session.build()
+        session.page_reviewed.add(0)
+        session.decide(0, "remove")
+        self.assertFalse(session.page_reviewed)
+
+    def test_remove_cleans_original_payload_and_preserves_service(self):
+        before = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        session = self.reviewed()
+        data, report = session.build()
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            text = doc[0].get_text()
+            self.assertNotIn("Alias Example", text)
+            self.assertNotIn("case@", text)
+            self.assertNotIn("0900-", text)
+            self.assertIn("60 minutes", text)
+            self.assertFalse(doc[0].first_annot)
+            self.assertFalse(doc[0].get_links())
+            self.assertEqual(doc.embfile_count(), 0)
+            self.assertFalse(doc.metadata["author"])
+            self.assertFalse(doc.get_xml_metadata())
+        reader = PdfReader(io.BytesIO(data))
+        self.assertNotIn("Alias Example", reader.pages[0].extract_text())
+        self.assertNotIn("/Info", reader.trailer)
+        self.assertIsInstance(reader.pages[0].get("/Annots", NullObject()), NullObject)
+        self.assertEqual(before, hashlib.sha256(self.source.read_bytes()).hexdigest())
+        report_text = json.dumps(report, ensure_ascii=False)
+        for term in ("Alias Example", "PRIVATE_", str(self.source)):
+            self.assertNotIn(term, report_text)
+
+    def test_final_review_no_overwrite_and_digest_gate(self):
+        session = self.reviewed()
+        data, report = session.build()
+        out = self.root / "output.pdf"
+        with self.assertRaisesRegex(ReviewError, "最終頁面"):
+            save_reviewed(data, report, out, self.source)
+        report["final_pages_reviewed"] = True
+        with self.assertRaisesRegex(ReviewError, "原始文件"):
+            save_reviewed(data, report, self.source, self.source)
+        with self.assertRaisesRegex(ReviewError, "內容不同"):
+            save_reviewed(data + b"X", report, out, self.source)
+        pdf, companion = save_reviewed(data, report, out, self.source)
+        self.assertEqual(pdf.read_bytes(), data)
+        self.assertTrue(json.loads(companion.read_text("utf-8"))["final_pages_reviewed"])
+        with self.assertRaisesRegex(ReviewError, "同名"):
+            save_reviewed(data, report, out, self.source)
+
+    def test_existing_report_prevents_pdf_creation(self):
+        session = self.reviewed()
+        data, report = session.build()
+        report["final_pages_reviewed"] = True
+        output = self.root / "output.pdf"
+        companion = output.with_suffix(".report.json")
+        companion.write_text("existing", encoding="utf-8")
+        with self.assertRaises(ReviewError):
+            save_reviewed(data, report, output, self.source)
+        self.assertFalse(output.exists())
+        self.assertEqual(companion.read_text("utf-8"), "existing")
+
+    def test_source_changed_blocks(self):
+        session = self.reviewed()
+        self.source.write_bytes(self.source.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ReviewError, "已變更"):
+            session.build()
+
+    def test_keep_requires_reason(self):
+        with self.assertRaisesRegex(ReviewError, "理由"):
+            self.session().decide(0, "keep")
+
+    def test_replacement_too_long_for_box(self):
+        session = self.reviewed()
+        self.decision(session, "Alias Example", replacement="W" * 55)
+        session.page_reviewed.add(0)
+        with self.assertRaisesRegex(ReviewError, "無法放入"):
+            session.build()
+
+    def test_overlap_blocks(self):
+        session = self.session()
+        session.add_term("Alias")
+        session.add_term("Alias Example")
+        self.decision(session, "Alias")
+        with self.assertRaisesRegex(ReviewError, "重疊"):
+            self.decision(session, "Alias Example")
+
+    def test_manual_rectangle_removes_image_pixels_and_preserves_outside(self):
+        result = self.root / "image.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((40, 250), "Synthetic service content")
+            bitmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 64, 64), False)
+            bitmap.clear_with(0)
+            page.insert_image(fitz.Rect(32, 32, 160, 160), pixmap=bitmap)
+            doc.save(result)
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        session.decide(0, "keep", reason="其餘像素經確認")
+        session.add_region(0, [68, 68, 110, 110])
+        session.decide(1, "remove")
+        session.page_reviewed.add(0)
+        data, _ = session.build()
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            image = doc[0].get_image_info(xrefs=True)
+            self.assertEqual(len(image), 1)
+            self.assertEqual(len(doc[0].get_images()), 1)
+            self.assertEqual(sum(doc.xref_is_image(ref) for ref in range(1, doc.xref_length())), 1)
+            pixel_data = fitz.Pixmap(doc, image[0]["xref"])
+            self.assertEqual(pixel_data.pixel(25, 25), (255, 255, 255))
+            self.assertEqual(pixel_data.pixel(2, 2), (0, 0, 0))
+            self.assertIn("service content", doc[0].get_text())
+
+    def test_kept_image_reencodes_jpeg_metadata(self):
+        path = self.root / "metadata-in-image.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((40, 250), "Synthetic service content")
+            bitmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 16, 16), False)
+            bitmap.clear_with(80)
+            jpeg = bitmap.tobytes("jpeg")
+            private = b"PRIVATE_SYNTHETIC_IMAGE_COMMENT"
+            comment = b"\xff\xfe" + (len(private) + 2).to_bytes(2, "big") + private
+            page.insert_image(fitz.Rect(32, 32, 64, 64), stream=jpeg[:2] + comment + jpeg[2:])
+            doc.save(path)
+        self.assertIn(private, path.read_bytes())
+        session = self.session(path)
+        session.decide(0, "keep", reason="虛構圖像可保留")
+        session.page_reviewed.add(0)
+        data, _ = session.build()
+        self.assertNotIn(private, data)
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            xref = doc[0].get_images()[0][0]
+            self.assertEqual(doc.xref_get_key(xref, "Filter"), ("name", "/FlateDecode"))
+            self.assertEqual(fitz.Pixmap(doc, xref).pixel(2, 2), (80, 80, 80))
+
+    def test_image_pixel_limit_blocks_before_review(self):
+        def add_image(doc):
+            bitmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+            bitmap.clear_with(0)
+            doc[0].insert_image(fitz.Rect(32, 200, 80, 248), pixmap=bitmap)
+
+        path = self.variant("pixel-limit", add_image)
+        with patch("engine.MAX_IMAGE_PIXELS", 399):
+            with self.assertRaisesRegex(ReviewError, "圖片像素"):
+                self.session(path)
+
+    def test_scan_page_blocks(self):
+        path = self.variant("blank", lambda doc: doc.new_page())
+        session = self.session(path)
+        self.assertTrue(any("掃描頁" in item for item in session.blockers))
+        with self.assertRaises(ReviewError):
+            session.build()
+
+    def test_rotation_and_crop_block(self):
+        for name, change in (
+            ("rotation", lambda doc: doc[0].set_rotation(90)),
+            ("crop", lambda doc: doc[0].set_cropbox(fitz.Rect(10, 10, 580, 800))),
+        ):
+            with self.subTest(kind=name):
+                session = self.session(self.variant(name, change))
+                self.assertTrue(any("旋轉或裁切" in item for item in session.blockers))
+
+    def test_encrypted_pdf_blocks_even_with_empty_user_password(self):
+        path = self.variant("encrypted", lambda doc: None, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="synthetic-owner")
+        with self.assertRaisesRegex(ReviewError, "加密"):
+            self.session(path)
+
+    def test_form_signature_and_layers_block(self):
+        def add_form(doc):
+            widget = fitz.Widget()
+            widget.field_name = "synthetic"
+            widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            widget.rect = fitz.Rect(50, 170, 200, 190)
+            doc[0].add_widget(widget)
+
+        actions = {
+            "form": add_form,
+            "signature": lambda doc: doc.xref_set_key(doc.pdf_catalog(), "Perms", "<< /DocMDP null >>"),
+            "layer": lambda doc: doc.add_ocg("synthetic layer"),
+        }
+        for name, action in actions.items():
+            with self.subTest(kind=name):
+                session = self.session(self.variant(name, action))
+                self.assertTrue(session.blockers)
+                with self.assertRaises(ReviewError):
+                    session.build()
+
+    def test_invisible_text_blocks(self):
+        def hide(doc):
+            doc[0].insert_text((50, 180), "Hidden fictional text", render_mode=3)
+
+        session = self.session(self.variant("hidden", hide))
+        self.assertTrue(any("隱藏文字" in item for item in session.blockers))
+        with self.assertRaises(ReviewError):
+            session.build()
+
+    def test_invalid_header_and_file_limit_block(self):
+        invalid = self.root / "invalid.pdf"
+        invalid.write_bytes(b"not a PDF")
+        with self.assertRaisesRegex(ReviewError, "不是支援"):
+            self.session(invalid)
+        with patch("engine.MAX_FILE_BYTES", 100):
+            with self.assertRaisesRegex(ReviewError, "40 MiB"):
+                self.session()
+
+    def test_object_page_character_and_time_limits(self):
+        for limit, value, message in (
+            ("MAX_OBJECTS", 1, "物件數"),
+            ("MAX_PAGES", 0, "頁數"),
+            ("MAX_PAGE_CHARACTERS", 1, "單頁可抽取文字"),
+            ("MAX_PHASE_SECONDS", -1, "時間上限"),
+        ):
+            with self.subTest(limit=limit), patch(f"engine.{limit}", value):
+                with self.assertRaisesRegex(ReviewError, message):
+                    self.session()
+
+    def test_both_parsers_detect_source_left_in_unredacted_pdf(self):
+        session = self.reviewed()
+        with self.assertRaisesRegex(ReviewError, "仍可擷取"):
+            session.inspect_output(self.source.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()
