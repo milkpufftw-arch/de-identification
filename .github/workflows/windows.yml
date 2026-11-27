@@ -24,6 +24,25 @@ jobs:
       - name: Test, build, and launch the extracted portable executable
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: Launch with Windows Firewall blocking the executable
+        id: isolated
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path artifacts -Filter '*-Windows-x64-*.zip'
+          ./scripts/smoke-windows.ps1 -Zip $zip.FullName -Isolated
+      - name: Report candidate checksums and test outcome
+        shell: pwsh
+        env:
+          ISOLATED_OUTCOME: ${{ steps.isolated.outcome }}
+        run: |
+          "### Windows x64 portable candidate" >> $env:GITHUB_STEP_SUMMARY
+          "Unit tests and extracted-EXE synthetic PDF smoke passed." >> $env:GITHUB_STEP_SUMMARY
+          "EXE blocked by Windows Firewall: $env:ISOLATED_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content artifacts/SHA256SUMS.txt | ForEach-Object {
+            "    $_" >> $env:GITHUB_STEP_SUMMARY
+          }
       - name: Upload the verified build candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

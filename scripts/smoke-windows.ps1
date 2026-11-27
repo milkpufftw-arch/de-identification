@@ -27,11 +27,31 @@ try {
         throw 'The ZIP lacks its exe, _internal folder or synthetic fixture.'
     }
     if ($Isolated) {
+        if ((Get-Service -Name MpsSvc).Status -ne 'Running') {
+            throw 'Windows Firewall must be running for the isolated smoke test.'
+        }
+        $ProfileNames = @(Get-NetConnectionProfile | ForEach-Object {
+            if ($_.NetworkCategory -eq 'DomainAuthenticated') { 'Domain' }
+            else { $_.NetworkCategory.ToString() }
+        } | Select-Object -Unique)
+        $Profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {
+            $_.Name -in $ProfileNames
+        })
+        if ($Profiles.Count -ne $ProfileNames.Count -or @($Profiles | Where-Object {
+            $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False'
+        }).Count -ne 0) {
+            throw 'Active Windows network profiles must enforce local firewall rules.'
+        }
         foreach ($Direction in 'Outbound', 'Inbound') {
             $Rule = 'SocialWorkPrivacySmoke-' + [guid]::NewGuid()
             New-NetFirewallRule -Name $Rule -DisplayName $Rule -Profile Any -Program $Exe `
                 -Direction $Direction -Action Block | Out-Null
             $Rules += $Rule
+            $EffectiveRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $Rule
+            $Program = ($EffectiveRule | Get-NetFirewallApplicationFilter).Program
+            if ($EffectiveRule.Enabled -ne 'True' -or $EffectiveRule.Action -ne 'Block' -or $Program -ne $Exe) {
+                throw 'The temporary firewall rule is not effective for this executable.'
+            }
         }
     }
 
