@@ -18,3 +18,24 @@ release-inputs/
 *.core
 core
 *.log
+
+# Local configuration, credentials and private test data
+.env
+.env.*
+!.env.example
+.envrc
+.direnv/
+.netrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+id_rsa
+id_ed25519
+credentials.json
+secrets/
+private/
+case-data/
