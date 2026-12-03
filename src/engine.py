@@ -332,6 +332,8 @@ class Session:
         self.metadata_present = bool(
             any(value for key, value in self.doc.metadata.items() if key not in {"format", "encryption"})
             or self.doc.get_xml_metadata()
+            # pypdf can recover /Info from an earlier incremental trailer.
+            or any((reader.metadata or {}).values())
         )
         self.attachment_count = self.doc.embfile_count()
         text_characters = 0
