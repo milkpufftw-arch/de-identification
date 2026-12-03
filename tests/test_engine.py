@@ -1,4 +1,4 @@
-"""PDF review regression cases using only generated data."""
+"""PDF review regression cases using only synthetic data."""
 
 import hashlib
 import io
@@ -142,6 +142,50 @@ class EngineTests(unittest.TestCase):
         report_text = json.dumps(report, ensure_ascii=False)
         for term in ("Alias Example", "PRIVATE_", str(self.source)):
             self.assertNotIn(term, report_text)
+
+    def test_saved_report_flags_inherited_source_metadata(self):
+        source = Path(__file__).resolve().parents[1] / "samples" / "synthetic_test.pdf"
+        session = self.session(source)
+        for index in range(len(session.findings)):
+            session.decide(index, "keep", reason="虛構測試")
+        session.page_reviewed.update(range(len(session.doc)))
+        data, report = session.build()
+        report["final_pages_reviewed"] = True
+        pdf, companion = save_reviewed(data, report, self.root / "reviewed.pdf", source)
+
+        report_text = companion.read_text(encoding="utf-8")
+        self.assertIs(json.loads(report_text)["cleanup"]["metadata_present_in_source"], True)
+        with source.open("rb") as stream:
+            source_metadata = PdfReader(stream).metadata
+        for value in (source_metadata.author, source_metadata.title, str(source)):
+            self.assertNotIn(json.dumps(value, ensure_ascii=False)[1:-1], report_text)
+        with pdf.open("rb") as stream:
+            reader = PdfReader(stream)
+            self.assertNotIn("/Info", reader.trailer)
+            self.assertNotIn("/Metadata", reader.root_object)
+
+    def test_report_leaves_metadata_free_source_unflagged(self):
+        for name, info in (
+            ("absent", None),
+            ("non-dictionary", "(standalone string)"),
+            ("null-title", "<< /Title null >>"),
+            ("indirect-null-title", "<< /Title {xref} 0 R >>"),
+        ):
+            with self.subTest(name=name):
+                source = self.root / (name + ".pdf")
+                with fitz.open() as doc:
+                    doc.new_page().insert_text((50, 80), "Synthetic service content")
+                    if name == "indirect-null-title":
+                        null_xref = doc.get_new_xref()
+                        doc.update_object(null_xref, "null")
+                        info = info.format(xref=null_xref)
+                    if info is not None:
+                        doc.xref_set_key(-1, "Info", info)
+                    doc.save(source)
+                session = self.session(source)
+                session.page_reviewed.add(0)
+                _, report = session.build()
+                self.assertIs(report["cleanup"]["metadata_present_in_source"], False)
 
     def test_final_review_no_overwrite_and_digest_gate(self):
         session = self.reviewed()
