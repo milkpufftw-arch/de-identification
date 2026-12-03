@@ -55,6 +55,12 @@ SHA-256 可請資訊人員使用 PowerShell 的 `Get-FileHash -Algorithm SHA256`
 - [既有試用版檢視](docs/migration.md)
 - [版本更新紀錄](CHANGELOG.md)
 
+## 開發、接手與成果保存
+
+從 GitHub 取得最新版本或前次交接的分支後，先讀取專案開發規範與進度。進度文件包含 Python 3.12 的安裝、測試、建置與待驗收項目。使用獨立分支提交並推送階段成果，透過 Pull Request 交由專案擁有者審閱。[開發規範](AGENTS.md) · [專案進度與安裝測試](PROJECT_STATUS.md)
+
+桌面程式無必要環境變數。`QT_QPA_PLATFORM` 等值供開發測試時選用。[開發變數參考](.env.example)
+
 ## 授權
 
 本專案沿用 GNU AGPLv3。第三方元件按各自授權散布。程式內可由「說明 → 關於與授權」查看本機授權資訊。[授權全文](LICENSE) · [第三方聲明](THIRD_PARTY_NOTICES.md)
