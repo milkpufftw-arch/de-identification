@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 import pymupdf as fitz
-from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QDir, QRectF, QSignalBlocker, QStandardPaths, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -38,7 +38,7 @@ from shiboken6 import delete
 
 from engine import Session, ReviewError, VERSION, save_reviewed
 from limits import limit_process_memory, pdf_operation
-from storage import local_path
+from storage import directory_accepts_new_files, local_path
 from vault import Vault, VaultError
 
 PRODUCT_NAME = "社工文件本機去識別化工具"
@@ -641,6 +641,33 @@ class Window(QMainWindow):
         ) == QMessageBox.StandardButton.Yes:
             self.guarded(lambda: self.replacement.setText(self.vault.code(finding.text)))
 
+    def _export_suggestion(self):
+        filename = "去識別化文件_001.pdf"
+        locations = QStandardPaths.StandardLocation
+        for location in (locations.DocumentsLocation, locations.DesktopLocation, locations.HomeLocation):
+            candidate = Path(QStandardPaths.writableLocation(location))
+            if not candidate.is_absolute():
+                continue
+            try:
+                folder = local_path(candidate)
+                if folder in self.vault_folders or not folder.is_dir():
+                    continue
+                if directory_accepts_new_files(folder):
+                    return str(folder / filename)
+            except (OSError, ValueError):
+                continue
+
+        # Keep manual folder selection available when no user folder is suitable.
+        root = Path(QDir.rootPath())
+        if root.is_absolute():
+            try:
+                root = local_path(root)
+                if root.is_dir():
+                    return str(root / filename)
+            except (OSError, ValueError):
+                pass
+        raise ReviewError("找不到可瀏覽的本機磁碟。請確認本機磁碟可用後再試一次。")
+
     def export(self):
         if not self.session:
             return
@@ -658,7 +685,7 @@ class Window(QMainWindow):
             if not accepted:
                 return
             path, _ = QFileDialog.getSaveFileName(
-                self, "另存本機新檔", "去識別化文件_001.pdf", "PDF 文件 (*.pdf)",
+                self, "另存本機新檔", self._export_suggestion(), "PDF 文件 (*.pdf)",
                 options=FILE_DIALOG_OPTIONS,
             )
             if not path:

@@ -1,9 +1,11 @@
 """Exercise the desktop review controls with locally generated, fictional PDFs."""
 
+from contextlib import chdir
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -11,7 +13,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pymupdf as fitz
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QDir, QPointF, QStandardPaths, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete
@@ -153,6 +155,67 @@ class DesktopReviewTests(unittest.TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertTrue(report["final_pages_reviewed"])
         self.assertNotIn(PHONE, report_path.read_text(encoding="utf-8"))
+
+    def test_export_suggests_a_local_destination_independent_of_launch_directory(self):
+        self.window.table.setCurrentCell(0, 0)
+        self.window.accept_btn.click()
+        self.window.page_check.click()
+        self.window.next.click()
+        self.window.page_check.click()
+        self.assertTrue(self.window.export_btn.isEnabled())
+
+        documents = self.folder / "Documents"
+        desktop = self.folder / "Desktop"
+        home = self.folder / "Home"
+        launch = self.folder / "Program Files" / "WindowsApps"
+        for folder in (documents, desktop, home, launch):
+            folder.mkdir(parents=True)
+        locations = QStandardPaths.StandardLocation
+        standard_folders = {
+            locations.DocumentsLocation: str(documents),
+            locations.DesktopLocation: str(desktop),
+            locations.HomeLocation: str(home),
+        }
+
+        cases = (
+            ("available Documents", set(), documents),
+            ("Documents holds the vault", {documents}, desktop),
+            ("Documents and Desktop are unavailable", {documents, desktop}, home),
+            ("all user folders are unavailable", {documents, desktop, home}, Path(QDir.rootPath())),
+        )
+
+        def assert_dialog_folder(expected_folder):
+            with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as save:
+                self.window.export_btn.click()
+            save.assert_called_once()
+            self.assertEqual(Path(save.call_args.args[2]), expected_folder / "去識別化文件_001.pdf")
+
+        with (
+            chdir(launch),
+            patch.object(FinalPreview, "exec", return_value=1),
+            patch.object(QStandardPaths, "writableLocation", side_effect=standard_folders.__getitem__),
+        ):
+            for label, vault_folders, expected_folder in cases:
+                with self.subTest(label=label):
+                    self.window.vault_folders = vault_folders
+                    assert_dialog_folder(expected_folder)
+
+            if os.name == "nt":
+                with self.subTest("Documents denies the Add File permission"):
+                    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+                    acl_command = [str(icacls), str(documents)]
+                    everyone = "*S-1-1-0"
+                    subprocess.run(
+                        [*acl_command, "/deny", f"{everyone}:(WD)"], check=True, capture_output=True
+                    )
+                    self.addCleanup(
+                        subprocess.run, [*acl_command, "/remove:d", everyone], check=True, capture_output=True
+                    )
+                    with self.assertRaises(PermissionError), (documents / "probe").open("xb"):
+                        pass
+                    self.window.vault_folders = set()
+                    assert_dialog_folder(desktop)
+        self.window.error.assert_not_called()
 
 
 if __name__ == "__main__":
