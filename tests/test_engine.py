@@ -165,14 +165,27 @@ class EngineTests(unittest.TestCase):
             self.assertNotIn("/Metadata", reader.root_object)
 
     def test_report_leaves_metadata_free_source_unflagged(self):
-        source = self.root / "no-metadata.pdf"
-        with fitz.open() as doc:
-            doc.new_page().insert_text((50, 80), "Synthetic service content")
-            doc.save(source)
-        session = self.session(source)
-        session.page_reviewed.add(0)
-        _, report = session.build()
-        self.assertIs(report["cleanup"]["metadata_present_in_source"], False)
+        for name, info in (
+            ("absent", None),
+            ("non-dictionary", "(standalone string)"),
+            ("null-title", "<< /Title null >>"),
+            ("indirect-null-title", "<< /Title {xref} 0 R >>"),
+        ):
+            with self.subTest(name=name):
+                source = self.root / (name + ".pdf")
+                with fitz.open() as doc:
+                    doc.new_page().insert_text((50, 80), "Synthetic service content")
+                    if name == "indirect-null-title":
+                        null_xref = doc.get_new_xref()
+                        doc.update_object(null_xref, "null")
+                        info = info.format(xref=null_xref)
+                    if info is not None:
+                        doc.xref_set_key(-1, "Info", info)
+                    doc.save(source)
+                session = self.session(source)
+                session.page_reviewed.add(0)
+                _, report = session.build()
+                self.assertIs(report["cleanup"]["metadata_present_in_source"], False)
 
     def test_final_review_no_overwrite_and_digest_gate(self):
         session = self.reviewed()

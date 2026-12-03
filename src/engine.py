@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pymupdf as fitz
 from pypdf import Configuration, PdfReader, apply_configuration
+from pypdf.errors import PdfReadError
+from pypdf.generic import NullObject
 from storage import local_path
 
 VERSION = "1.0.0"
@@ -332,9 +334,16 @@ class Session:
         self.metadata_present = bool(
             any(value for key, value in self.doc.metadata.items() if key not in {"format", "encryption"})
             or self.doc.get_xml_metadata()
-            # pypdf can recover /Info from an earlier incremental trailer.
-            or any((reader.metadata or {}).values())
         )
+        # pypdf can recover /Info from an earlier incremental trailer.
+        if not self.metadata_present:
+            try:
+                info = reader.metadata or {}
+                values = (entry.get_object() for entry in info.values())
+                self.metadata_present = any(value and not isinstance(value, NullObject) for value in values)
+            except PdfReadError:
+                # An unreadable optional /Info does not affect page review.
+                pass
         self.attachment_count = self.doc.embfile_count()
         text_characters = 0
         for index, page in enumerate(self.doc):
