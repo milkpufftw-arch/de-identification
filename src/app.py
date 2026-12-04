@@ -44,6 +44,8 @@ from vault import Vault, VaultError
 PRODUCT_NAME = "社工文件本機去識別化工具"
 DECISIONS = {"pending": "待審", "remove": "移除／替換", "keep": "保留"}
 COLORS = {"pending": "#ac5b00", "remove": "#b42328", "keep": "#206442"}
+SELECTION_COLOR = "#155bc5"
+REGION_LIMIT = "本頁有旋轉或裁切，候選定位與框選無法使用。請直接查看頁面。"
 FILE_DIALOG_OPTIONS = (
     QFileDialog.Option.DontUseNativeDialog
     | QFileDialog.Option.DontResolveSymlinks
@@ -65,11 +67,13 @@ class PageView(QGraphicsView):
         self.drag_start = None
         self.drag_item = None
         self.manual = False
+        self.selection_rect = None
 
-    def display(self, page, findings=()):
+    def display(self, page, findings=(), selected=None):
         self.scene().clear()
         self.drag_start = None
         self.drag_item = None
+        self.selection_rect = None
         self.scale_factor = min(1.35, 1800 / max(page.rect.width, page.rect.height))
         matrix = fitz.Matrix(self.scale_factor, self.scale_factor)
         with pdf_operation():
@@ -89,8 +93,24 @@ class PageView(QGraphicsView):
             pen = QPen(QColor(COLORS[finding.decision]), 1.5)
             for rect in finding.rects:
                 x0, y0, x1, y1 = (value * self.scale_factor for value in rect)
-                self.scene().addRect(QRectF(x0, y0, x1 - x0, y1 - y0), pen)
+                box = QRectF(x0, y0, x1 - x0, y1 - y0)
+                self.scene().addRect(box, pen)
+                if finding is selected:
+                    if self.selection_rect is None:
+                        self.selection_rect = box
+                    self.highlight(box)
         self.fit_width()
+        self.focus_selection()
+
+    def highlight(self, box):
+        for color, width, layer in (("#ffffff", 6, 1), (SELECTION_COLOR, 3, 2)):
+            pen = QPen(QColor(color), width)
+            pen.setCosmetic(True)
+            self.scene().addRect(box, pen).setZValue(layer)
+
+    def focus_selection(self):
+        if self.selection_rect is not None:
+            self.centerOn(self.selection_rect.center())
 
     def fit_width(self):
         width = self.scene().sceneRect().width()
@@ -102,6 +122,7 @@ class PageView(QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.fit_width()
+        self.focus_selection()
 
     def mousePressEvent(self, event):
         if self.manual and event.button() == Qt.MouseButton.LeftButton:
@@ -240,7 +261,12 @@ class Window(QMainWindow):
         layout.addLayout(toolbar)
         self.status = QLabel("請匯入隨附的虛構範例 PDF，匯入後會自動執行規則掃描。")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.blockers_btn = QPushButton("查看匯出限制")
+        self.blockers_btn.clicked.connect(self.show_blockers)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.blockers_btn)
+        layout.addLayout(status_row)
 
         split = QSplitter()
         split.addWidget(self.create_page_panel())
@@ -284,6 +310,10 @@ class Window(QMainWindow):
         controls.addWidget(self.page_check)
         controls.addStretch()
         layout.addLayout(controls)
+        self.page_note = QLabel(REGION_LIMIT)
+        self.page_note.setWordWrap(True)
+        self.page_note.hide()
+        layout.addWidget(self.page_note)
 
         self.prev.clicked.connect(lambda: self.go(-1))
         self.next.clicked.connect(lambda: self.go(1))
@@ -296,7 +326,7 @@ class Window(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.addWidget(QLabel("② 規則掃描與候選清單"))
-        legend = QLabel("橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
+        legend = QLabel("藍框：目前選取　橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
         legend.setWordWrap(True)
         layout.addWidget(legend)
         self.table = QTableWidget(0, 5)
@@ -358,6 +388,7 @@ class Window(QMainWindow):
         layout.addLayout(actions)
 
         self.table.itemSelectionChanged.connect(self.select)
+        self.table.itemClicked.connect(lambda _: self.view.focus_selection())
         self.accept_btn.clicked.connect(lambda: self.decide("remove"))
         self.keep_btn.clicked.connect(lambda: self.decide("keep"))
         self.reset_btn.clicked.connect(lambda: self.decide("pending"))
@@ -379,6 +410,25 @@ class Window(QMainWindow):
 
     def error(self, message):
         QMessageBox.warning(self, "需要處理", message)
+
+    def show_blockers(self):
+        if not self.session or not self.session.blockers:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("PDF 匯出限制")
+        dialog.resize(540, 280)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit("\n".join(self.session.blockers))
+        details.setAccessibleName("PDF 匯出限制")
+        details.setReadOnly(True)
+        layout.addWidget(details)
+        close = QPushButton("關閉")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        try:
+            dialog.exec()
+        finally:
+            delete(dialog)
 
     def guarded(self, action):
         try:
@@ -421,18 +471,39 @@ class Window(QMainWindow):
         self.replacement.clear()
         self.reason.clear()
 
+    def selected_row(self):
+        return self.table.currentRow() if self.table.selectedItems() else -1
+
+    def page_supports_regions(self):
+        if self.session is None:
+            return False
+        page = self.session.doc[self.page]
+        return page.rotation == 0 and page.cropbox == page.mediabox
+
     def refresh_controls(self):
         has_session = self.session is not None
-        can_edit = has_session and not self.session.blockers
-        selected = can_edit and self.table.currentRow() >= 0
-        for control in (self.manual, self.page_check, self.term, self.add_btn):
-            control.setEnabled(can_edit)
+        blocked = has_session and bool(self.session.blockers)
+        can_export = has_session and not blocked
+        row = self.selected_row()
+        selected = has_session and row >= 0
+        can_frame = self.page_supports_regions()
+        if not can_frame:
+            self.manual.setChecked(False)
+        self.manual.setEnabled(can_frame)
+        self.page_note.setVisible(has_session and not can_frame)
+        for control in (self.page_check, self.term, self.add_btn):
+            control.setEnabled(has_session)
+        self.page_check.setText("本頁可見內容已複核" if blocked else "本頁全文已複核")
         for control in (self.replacement, self.reason, self.accept_btn, self.keep_btn, self.reset_btn):
             control.setEnabled(selected)
         self.lock_btn.setEnabled(self.vault is not None)
-        self.code_btn.setEnabled(selected and self.vault is not None)
+        self.code_btn.setEnabled(
+            can_export and selected and self.vault is not None
+            and self.session.findings[row].kind not in {"圖片待審", "手動框選"}
+        )
         self.prev.setEnabled(has_session and self.page > 0)
         self.next.setEnabled(has_session and self.page + 1 < len(self.session.doc))
+        self.blockers_btn.setVisible(has_session and len(self.session.blockers) > 1)
         self.export_btn.setEnabled(False)
         if not has_session:
             return
@@ -440,24 +511,34 @@ class Window(QMainWindow):
         n_pages = len(session.doc)
         pending = sum(finding.decision == "pending" for finding in session.findings)
         reviewed = len(session.page_reviewed)
-        self.export_btn.setEnabled(can_edit and pending == 0 and reviewed == n_pages)
+        self.export_btn.setEnabled(can_export and pending == 0 and reviewed == n_pages)
+        review_label = "可見內容已複核" if blocked else "全文已複核"
+        summary = (
+            f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
+            f"{review_label} {reviewed} / {n_pages} 頁。"
+        )
         if session.blockers:
-            self.status.setText("此 PDF 可檢視，禁止匯出。\n" + "\n".join(session.blockers))
-        else:
-            self.status.setText(
-                f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
-                f"全文已複核 {reviewed} / {n_pages} 頁。"
+            summary = (
+                "此 PDF 可複核／不能匯出。複核決定僅保留於本次開啟，如需匯出，請改用支援的 PDF。\n"
+                f"{session.blockers[0]}\n{summary}"
             )
+        self.status.setText(summary)
 
     def refresh_table(self):
         with QSignalBlocker(self.table):
             self.table.setRowCount(len(self.session.findings))
+            image_numbers = {}
             for row, finding in enumerate(self.session.findings):
+                description = finding.text
+                if finding.kind == "圖片待審":
+                    number = image_numbers.get(finding.page, 0) + 1
+                    image_numbers[finding.page] = number
+                    description = f"第 {finding.page + 1} 頁｜圖片 {number}"
                 fields = (
                     str(finding.page + 1),
                     finding.kind,
                     finding.confidence,
-                    finding.text,
+                    description,
                     DECISIONS[finding.decision],
                 )
                 for column, field in enumerate(fields):
@@ -471,14 +552,20 @@ class Window(QMainWindow):
         if not self.session:
             return
         page = self.session.doc[self.page]
-        findings = (finding for finding in self.session.findings if finding.page == self.page)
-        self.view.display(page, findings if not self.session.blockers else ())
+        if self.page_supports_regions():
+            row = self.selected_row()
+            selected = self.session.findings[row] if row >= 0 else None
+            findings = (finding for finding in self.session.findings if finding.page == self.page)
+            self.view.display(page, findings, selected)
+        else:
+            self.view.display(page)
         self.page_label.setText(f"{self.page + 1} / {len(self.session.doc)}")
         with QSignalBlocker(self.page_check):
             self.page_check.setChecked(self.page in self.session.page_reviewed)
         self.refresh_controls()
 
     def set_manual(self, enabled):
+        enabled = enabled and self.page_supports_regions()
         self.view.manual = enabled
         self.view.viewport().setCursor(
             Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
@@ -494,6 +581,8 @@ class Window(QMainWindow):
             self.guarded(self.render)
 
     def review_page(self, checked):
+        if not self.session:
+            return
         if checked:
             self.session.page_reviewed.add(self.page)
         else:
@@ -501,24 +590,27 @@ class Window(QMainWindow):
         self.refresh_controls()
 
     def select(self):
-        row = self.table.currentRow()
+        row = self.selected_row()
         if not self.session or row < 0:
             self.clear_editor()
-            self.refresh_controls()
+            self.guarded(self.render)
             return
         finding = self.session.findings[row]
         self.page = finding.page
-        self.original.setPlainText(f"{finding.text}\n來源：{finding.source}")
+        details = [self.table.item(row, 3).text(), f"來源：{finding.source}"]
+        if finding.kind == "圖片待審":
+            details.append("圖片未使用 OCR，請直接檢查文字、人物與其他識別線索。")
+        if not self.page_supports_regions():
+            details.append(REGION_LIMIT)
+        elif finding.kind == "圖片待審":
+            details.append("移除／替換會處理整個圖片框內的內容。如需處理局部，請在該處框選。")
+        self.original.setPlainText("\n".join(details))
         self.replacement.setText(finding.replacement)
         self.reason.setText(finding.reason)
         self.guarded(self.render)
-        if finding.rects and not self.session.blockers:
-            x0, y0, x1, y1 = finding.rects[0]
-            scale = self.view.scale_factor / 2
-            self.view.centerOn((x0 + x1) * scale, (y0 + y1) * scale)
 
     def decide(self, state):
-        row = self.table.currentRow()
+        row = self.selected_row()
         if not self.session or row < 0:
             return
 
@@ -530,7 +622,7 @@ class Window(QMainWindow):
         self.guarded(action)
 
     def add_term(self):
-        if not self.session or self.session.blockers:
+        if not self.session:
             return
 
         def action():
@@ -544,14 +636,14 @@ class Window(QMainWindow):
                 self.term.clear()
             self.search_status.setText(
                 f"已加入 {added} 個位置，可逐筆決定。"
-                if added else "沒有找到新位置。可確認搜尋詞，或在頁面上框選。"
+                if added else "沒有找到新位置。可確認搜尋詞，或前往可框選的頁面標記。"
             )
             self.search_status.show()
 
         self.guarded(action)
 
     def add_region(self, rect):
-        if not self.session or self.session.blockers:
+        if not self.page_supports_regions():
             return
 
         def action():
@@ -626,8 +718,8 @@ class Window(QMainWindow):
         self.refresh_controls()
 
     def get_code(self):
-        row = self.table.currentRow()
-        if not self.vault or not self.session or row < 0:
+        row = self.selected_row()
+        if not self.vault or not self.session or self.session.blockers or row < 0:
             return
         finding = self.session.findings[row]
         if finding.kind in {"圖片待審", "手動框選"}:
