@@ -84,6 +84,109 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(findings["家庭暴力"], ("敏感資訊提示", "需人工審核"))
         self.assertTrue(all(item.decision == "pending" for item in session.findings))
 
+    def test_contextual_name_hints_select_only_the_names(self):
+        result = self.root / "contextual-names.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for y, line in (
+                (65, "案主姓名：　許霧芒；主責人員: 葉朔禾"),
+                (90, "岑霂央（承辦社工）"),
+                (115, "安弦舟 社工"),
+                (140, "承辦人員：未提供"),
+                (165, "社工姓名：示例基金會"),
+                (190, "主責社工：星橋中心"),
+                (215, "本案（社工）"),
+                (240, "本案社工完成會談。"),
+                (265, "服務紀錄提到岑霂央。"),
+                (290, "案主姓名：長輩與其他人員同行。"),
+                (395, "江霜禾　逆境少年個案"),
+                (425, "本案 少年個案"),
+                (455, "村里辦公處（社工）"),
+                (615, "姓名：家長姓名"),
+            ):
+                page.insert_text((55, y), line, fontname="china-t")
+            page.insert_text((55, 315), "姓名", fontname="china-t")
+            page.insert_text((125, 315), "凌露陶", fontname="china-t")
+            page.insert_text((55, 340), "承辦人員：", fontname="china-t")
+            page.insert_text((125, 365), "朱雲芷", fontname="china-t")
+            page.insert_text((55, 490), "謝冬梨", fontname="china-t")
+            page.insert_text((125, 490), "非行少年個案", fontname="china-t")
+            page.insert_text((55, 520), "主責人員", fontname="china-t")
+            page.insert_text((125, 520), "劉秋苓（主責社工）", fontname="china-t")
+            page.insert_text((55, 550), "案主姓名", fontname="china-t")
+            page.insert_text((125, 550), "邱泉芽", fontname="china-t")
+            page.insert_text((195, 550), "少年個案", fontname="china-t")
+            page.insert_text((55, 580), "承辦人員", fontname="china-t")
+            page.insert_text((440, 580), "黃暮渚", fontname="china-t")
+            doc.save(result)
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        expected = {
+            "許霧芒", "葉朔禾", "岑霂央", "安弦舟", "凌露陶", "江霜禾", "謝冬梨", "劉秋苓", "邱泉芽",
+        }
+        self.assertCountEqual([item.text for item in session.findings], expected)
+        for item in session.findings:
+            self.assertEqual((item.kind, item.confidence), ("姓名線索", "需人工審核"))
+            self.assertEqual(item.decision, "pending")
+            start, end = item.occurrence
+            self.assertEqual(session.texts[0][start:end], item.text)
+            self.assertEqual(len(item.rects), 1)
+            self.assertEqual(session.doc[0].get_textbox(fitz.Rect(item.rects[0])), item.text)
+        self.assertEqual(session.add_term("岑霂央"), 1)
+        self.assertEqual(session.findings[-1].kind, "手動文字")
+
+    def test_contextual_name_keep_redaction_and_output_rescan(self):
+        result = self.root / "name-decisions.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((55, 65), "案主姓名：許霧芒", fontname="china-t")
+            page.insert_text((55, 95), "主責人員", fontname="china-t")
+            page.insert_text((125, 95), "許霧芒", fontname="china-t")
+            page.insert_text((55, 125), "岑霂央（承辦社工）", fontname="china-t")
+            page.insert_text((55, 155), "姓名：", fontname="china-t")
+            page.insert_text((245, 155), "陸星芃", fontname="china-t")
+            page.insert_text((55, 185), "承辦人員", fontname="china-t")
+            page.insert_text((440, 185), "黃暮渚", fontname="china-t")
+            doc.save(result)
+        before = result.read_bytes()
+        source_secondary = PdfReader(result).pages[0].extract_text()
+        self.assertRegex(source_secondary, r"姓名： +陸星芃")
+        self.assertRegex(source_secondary, r"承辦人員 +黃暮渚")
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        self.assertCountEqual([item.text for item in session.findings], ["許霧芒", "許霧芒", "岑霂央", "陸星芃"])
+        for index, item in enumerate(session.findings):
+            if item.text == "岑霂央":
+                session.decide(index, "remove", "P001")
+            elif item.text == "陸星芃" or item.rects[0][1] < 80:
+                session.decide(index, "remove")
+            else:
+                session.decide(index, "keep", reason="虛構保留理由")
+        session.page_reviewed.add(0)
+        with self.assertRaisesRegex(ReviewError, "仍可擷取"):
+            session.inspect_output(before)
+        data, report = session.build()
+        report["final_pages_reviewed"] = True
+        pdf, companion = save_reviewed(data, report, self.root / "reviewed-names.pdf", result)
+        with fitz.open(pdf) as doc:
+            primary = doc[0].get_text()
+        secondary = PdfReader(pdf).pages[0].extract_text()
+        for extracted in (primary, secondary):
+            self.assertEqual(extracted.count("許霧芒"), 1)
+            self.assertNotIn("岑霂央", extracted)
+            self.assertNotIn("陸星芃", extracted)
+            for term in ("案主姓名", "主責人員", "承辦社工", "P001", "黃暮渚"):
+                self.assertIn(term, extracted)
+        with fitz.open(pdf) as doc:
+            doc[0].insert_text((55, 215), "姓名：徐露槐", fontname="china-t")
+            unexpected = doc.tobytes()
+        with self.assertRaisesRegex(ReviewError, "輸出重新掃描發現未經確認的規則候選"):
+            session.inspect_output(unexpected)
+        report_text = companion.read_text(encoding="utf-8")
+        for term in ("許霧芒", "岑霂央", "陸星芃", "虛構保留理由", str(result)):
+            self.assertNotIn(term, report_text)
+        self.assertEqual(result.read_bytes(), before)
+
     def test_repeated_chinese_manual_name_reviewed_per_occurrence(self):
         result = self.root / "repeated.pdf"
         with fitz.open() as doc:

@@ -15,10 +15,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pymupdf as fitz
 from PySide6.QtCore import QDir, QPointF, QStandardPaths, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QGraphicsRectItem, QMessageBox, QPlainTextEdit,
+)
 from shiboken6 import delete
 
 from app import FinalPreview, Window
+from engine import ReviewError
 
 PHONE = "0900-000-001"
 FICTIONAL_NAME = "演練虛名"
@@ -102,6 +105,174 @@ class DesktopReviewTests(unittest.TestCase):
         self.assertEqual(self.window.session.findings[-1].page, 0)
         self.assertNotIn(0, self.window.session.page_reviewed)
         self.window.error.assert_not_called()
+
+    def test_masked_pdf_image_rows_focus_each_region_and_allow_local_review(self):
+        source = self.folder / "synthetic-masked-images.pdf"
+        image_size = fitz.IRect(0, 0, 8, 8)
+        image = fitz.Pixmap(fitz.csRGB, image_size, False)
+        image.clear_with(80)
+        mask = fitz.Pixmap(fitz.csGRAY, image_size, False)
+        mask.clear_with(128)
+        image_boxes = [
+            (0, fitz.Rect(120, 150, 220, 230)),
+            (0, fitz.Rect(160, 1200, 260, 1280)),
+            (1, fitz.Rect(210, 760, 310, 840)),
+        ]
+        with fitz.open() as document:
+            for _ in range(2):
+                page = document.new_page(width=540, height=1500)
+                page.insert_text((60, 60), "Synthetic document for masked image review.")
+            for page_index, box in image_boxes:
+                document[page_index].insert_image(
+                    box, stream=image.tobytes("png"), mask=mask.tobytes("png"),
+                    keep_proportion=False,
+                )
+            document.save(source)
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.window.load(source)
+        self.app.processEvents()
+
+        session = self.window.session
+        table = self.window.table
+        view = self.window.view
+        viewport = view.viewport()
+        self.assertTrue(any("透明遮罩" in blocker for blocker in session.blockers))
+        self.assertIn("可複核／不能匯出", self.window.status.text())
+        self.assertIn("透明遮罩", self.window.status.text())
+        self.assertTrue(self.window.manual.isEnabled())
+        self.assertTrue(self.window.term.isEnabled())
+        self.assertTrue(self.window.page_check.isEnabled())
+        self.assertIn("可見內容", self.window.page_check.text())
+        self.assertFalse(self.window.export_btn.isEnabled())
+
+        labels = [table.item(row, 3).text() for row in range(len(image_boxes))]
+        self.assertEqual(len(set(labels)), len(image_boxes))
+        self.assertIn("第 1 頁", labels[1])
+        self.assertIn("第 2 頁", labels[2])
+
+        for row in (0, 1, 0, 2):
+            page_index, box = image_boxes[row]
+            QTest.mouseClick(
+                table.viewport(), Qt.MouseButton.LeftButton,
+                pos=table.visualItemRect(table.item(row, 3)).center(),
+            )
+            self.app.processEvents()
+            self.assertEqual(self.window.page, page_index)
+            self.assertIn(labels[row], self.window.original.toPlainText())
+            self.assertIn("OCR", self.window.original.toPlainText())
+            for control in (self.window.accept_btn, self.window.keep_btn, self.window.reset_btn):
+                self.assertTrue(control.isEnabled())
+            selected_outlines = [
+                item.rect() for item in view.scene().items()
+                if isinstance(item, QGraphicsRectItem) and item.pen().color().name() == "#155bc5"
+            ]
+            self.assertEqual(len(selected_outlines), 1)
+            outline = selected_outlines[0]
+            scale = view.scale_factor
+            self.assertAlmostEqual(outline.x() / scale, box.x0)
+            self.assertAlmostEqual(outline.y() / scale, box.y0)
+            self.assertAlmostEqual(outline.width() / scale, box.width)
+            self.assertAlmostEqual(outline.height() / scale, box.height)
+            self.assertTrue(viewport.rect().contains(view.mapFromScene(outline.center())))
+
+        view.verticalScrollBar().setValue(0)
+        self.assertFalse(viewport.rect().contains(view.mapFromScene(outline.center())))
+        QTest.mouseClick(
+            table.viewport(), Qt.MouseButton.LeftButton,
+            pos=table.visualItemRect(table.item(2, 3)).center(),
+        )
+        self.assertTrue(viewport.rect().contains(view.mapFromScene(outline.center())))
+
+        self.window.page_check.click()
+        self.assertEqual(session.page_reviewed, {1})
+        self.window.accept_btn.click()
+        self.assertEqual(session.findings[2].decision, "remove")
+        self.assertEqual(session.page_reviewed, set())
+        self.window.reset_btn.click()
+        self.assertEqual(session.findings[2].decision, "pending")
+
+        self.window.term.setText("Synthetic document")
+        self.window.add_btn.click()
+        self.assertEqual([finding.kind for finding in session.findings[-2:]], ["手動文字"] * 2)
+        self.window.vault = Mock()
+        self.window.refresh_controls()
+        self.assertFalse(self.window.code_btn.isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            self.window.get_code()
+        confirm.assert_not_called()
+        self.window.vault.code.assert_not_called()
+        self.window.manual.click()
+        start = view.mapFromScene(QPointF(160 * view.scale_factor, 90 * view.scale_factor))
+        end = view.mapFromScene(QPointF(210 * view.scale_factor, 110 * view.scale_factor))
+        self.assertTrue(viewport.rect().contains(start) and viewport.rect().contains(end))
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, end)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+        self.assertEqual(session.findings[-1].kind, "手動框選")
+        self.window.error.assert_not_called()
+
+        for row in range(len(session.findings)):
+            table.setCurrentCell(row, 0)
+            self.window.reason.setText("合成範例保留說明")
+            self.window.keep_btn.click()
+        self.assertTrue(all(finding.decision == "keep" for finding in session.findings))
+        self.window.page_check.click()
+        self.window.next.click()
+        self.window.page_check.click()
+        self.assertEqual(session.page_reviewed, {0, 1})
+        self.assertFalse(self.window.export_btn.isEnabled())
+        with self.assertRaisesRegex(ReviewError, "透明遮罩"):
+            session.build()
+        with (
+            patch.object(FinalPreview, "exec") as preview,
+            patch.object(QFileDialog, "getSaveFileName") as save,
+        ):
+            self.window.export()
+        preview.assert_not_called()
+        save.assert_not_called()
+        self.assertIn("透明遮罩", self.window.error.call_args.args[0])
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
+
+    def test_rotated_or_cropped_pages_disable_positioning_for_only_that_page(self):
+        transforms = (
+            ("rotation", lambda page: page.set_rotation(90)),
+            ("crop", lambda page: page.set_cropbox(fitz.Rect(25, 25, 580, 800))),
+        )
+        for name, transform in transforms:
+            with self.subTest(name=name):
+                source = self.folder / f"synthetic-{name}.pdf"
+                with fitz.open(self.source) as document:
+                    transform(document[0])
+                    document.new_page()
+                    document.save(source)
+                self.window.load(source)
+                self.app.processEvents()
+                self.assertTrue(self.window.blockers_btn.isVisible())
+
+                def inspect_blockers(dialog):
+                    details = dialog.findChild(QPlainTextEdit)
+                    self.assertEqual(details.toPlainText().splitlines(), self.window.session.blockers)
+
+                with patch.object(QDialog, "exec", new=inspect_blockers):
+                    self.window.blockers_btn.click()
+                self.window.table.setCurrentCell(0, 0)
+                self.assertIn("旋轉或裁切", self.window.original.toPlainText())
+                self.assertFalse(self.window.manual.isEnabled())
+                self.assertTrue(self.window.term.isEnabled())
+                self.assertTrue(self.window.page_check.isEnabled())
+                self.assertFalse(any(
+                    isinstance(item, QGraphicsRectItem) for item in self.window.view.scene().items()
+                ))
+                self.window.next.click()
+                self.assertTrue(self.window.manual.isEnabled())
+                self.window.manual.click()
+                self.window.prev.click()
+                self.assertFalse(self.window.manual.isEnabled())
+                self.assertFalse(self.window.view.manual)
+                self.assertFalse(self.window.manual.isChecked())
+                previous_count = len(self.window.session.findings)
+                self.window.add_region([200, 200, 240, 240])
+                self.assertEqual(len(self.window.session.findings), previous_count)
 
     def test_export_requires_visual_confirmation_and_redacts_underlying_text(self):
         source_hash = hashlib.sha256(self.source.read_bytes()).hexdigest()
