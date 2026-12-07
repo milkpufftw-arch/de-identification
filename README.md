@@ -6,14 +6,16 @@
 
 ## Windows 10／11 x64 使用方式
 
-1. 目前提供 Windows x64 免安裝候選包，可從 [GitHub Actions 建置結果](https://github.com/milkpufftw-arch/de-identification/actions/runs/45927388837#artifacts) 的 `Windows-x64-portable-candidate` 下載。外層 ZIP 包含 `SocialWorkPrivacyTool-Windows-x64-v1.0-test.zip`、對應原始碼 ZIP 與 `SHA256SUMS.txt`；請再完整解壓 Windows ZIP。Actions 檔案有保留期限；目前尚無正式 Release。正式發行後會在 [GitHub Releases](https://github.com/milkpufftw-arch/de-identification/releases) 提供正式 ZIP 與同版雜湊。
+1. 目前提供 **v1.1.0 批次複核候選版**，可從 [GitHub Actions 建置結果](https://github.com/milkpufftw-arch/de-identification/actions/runs/47743607751#artifacts) 的 `Windows-x64-portable-candidate` 下載。外層 ZIP 包含 `SocialWorkPrivacyTool-Windows-x64-v1.1.0-test.zip`、`SocialWorkPrivacyTool-Source-v1.1.0.zip` 與 `SHA256SUMS.txt`；請再完整解壓 Windows ZIP。Actions 檔案有保留期限；目前尚無正式 Release。正式發行後會在 [GitHub Releases](https://github.com/milkpufftw-arch/de-identification/releases) 提供正式 ZIP 與同版雜湊。
 2. 對 ZIP 按滑鼠右鍵，選「解壓縮全部」。保留解壓後的完整資料夾，包含執行檔旁的 `_internal`。
 3. 在解壓後的資料夾雙擊 `SocialWorkPrivacyTool.exe`。設計供標準帳戶開啟，使用端無須安裝 Python 或額外工具。可用附帶的 `samples/synthetic_test.pdf` 練習。
 4. 若未簽章程式觸發 Windows 防護或機構限制，先停止執行，將發行頁及 SHA-256 交由資訊人員確認，並遵循機構政策。
 
 SHA-256 可請資訊人員使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 檢查。候選包應與同次 Actions 的 `SHA256SUMS.txt` 及建置摘要一致；正式版應與同版發行頁公布的值一致。
 
-2026-11-27 的 [Windows 候選包實機驗收紀錄](docs/windows-acceptance-2026-11-27.md) 共記錄 **19 項通過、2 項失敗、12 項未測**。該次已完成合成 PDF 匯入、候選決策、預覽、另存與原檔雜湊檢查。標準帳戶、乾淨環境、斷網及完整網路監測等項目仍待補驗。上方下載連結對應該次受測的候選包，修正版的進度請見 [專案交接](PROJECT_STATUS.md)。
+v1.1.0 的 Windows CI 共 61 項測試，**60 項通過、1 項 Linux 專用測試跳過**；建置、解壓 EXE 自測及防火牆封鎖下的 EXE 自測均通過。本機核對 ZIP 雜湊、完整解壓後的 256 個檔案與打包自測也通過。[本次驗證範圍及 SHA-256](docs/batch-review-2026-12-07.md)
+
+2026-11-27 的 [Windows 候選包實機驗收紀錄](docs/windows-acceptance-2026-11-27.md) 為舊版歷史結果，共記錄 **19 項通過、2 項失敗、12 項未測**。該次已完成合成 PDF 匯入、候選決策、預覽、另存與原檔雜湊檢查。標準帳戶、乾淨環境、斷網及完整網路監測等項目仍待補驗；不能將歷史互動結果視為 v1.1.0 已完成全部驗收。[專案交接](PROJECT_STATUS.md)
 
 ## 五個步驟
 
@@ -60,7 +62,7 @@ SHA-256 可請資訊人員使用 PowerShell 的 `Get-FileHash -Algorithm SHA256`
 
 兩項修正仍須以新版 EXE 進行實機互動複驗。歷史驗收結果保留於原紀錄。
 
-本次功能驗收沿用 18 筆規則候選決策，尚未完成姓名、機構與間接識別組合的人工補查；測試輸出仍含合成姓名等資訊。機器重新檢查通過及成功另存，都不代表已完成全部去識別化。
+2026-11-27 的歷史功能驗收沿用 18 筆規則候選決策，尚未完成姓名、機構與間接識別組合的人工補查；該次測試輸出仍含合成姓名等資訊。機器重新檢查通過及成功另存，都不代表已完成全部去識別化。
 
 ## 支援範圍與問題回報
 
@@ -71,6 +73,7 @@ SHA-256 可請資訊人員使用 PowerShell 的 `Get-FileHash -Algorithm SHA256`
 - [自動與實機驗證結果](docs/test-results.md)
 - [Windows 驗收表](docs/windows-acceptance.md)
 - [2026-11-27 Windows 候選包實機驗收紀錄](docs/windows-acceptance-2026-11-27.md)
+- [2026-12-07 v1.1.0 批次複核驗證紀錄](docs/batch-review-2026-12-07.md)
 - [開發、建置與發行](docs/build-and-release.md)
 - [既有試用版檢視](docs/migration.md)
 - [版本更新紀錄](CHANGELOG.md)
