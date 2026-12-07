@@ -22,7 +22,7 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NullObject
 from storage import local_path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_FILE_BYTES = 40 * 1024 * 1024
 MAX_PAGES = 40
 MAX_OBJECTS = 15_000
@@ -148,6 +148,7 @@ class Rule:
     kind: str
     pattern: re.Pattern
     validate: object = None
+    exclude: re.Pattern | None = None
 
     def confidence(self, text):
         if self.validate is None:
@@ -155,9 +156,53 @@ class Rule:
         return "符合格式" if self.validate(text) else "待確認"
 
 
-def _rule(kind, pattern, validate=None):
-    return Rule(kind, re.compile(pattern), validate)
+def _rule(kind, pattern, validate=None, exclude=None):
+    return Rule(kind, re.compile(pattern), validate, exclude)
 
+
+_NAME_LABEL = (
+    r"(?:(?:個案|案主|服務對象|兒少|申請人|聯絡人|關係人|家長|照顧者|社工|工作人員|承辦人員|主責人員)?姓名"
+    r"|主責人員|主責社工|承辦人員|承辦社工|承辦人|工作人員|社工)"
+)
+_NAME_TEXT = r"[\u3400-\u9fff]{2,5}"
+_JUVENILE_CASE_ROLE = (
+    r"(?:(?:逆境|曝險|非行|觸法|司法|保護|安置|中輟|高風險|偏差行為)?少年個案|少年保護個案|兒少保護個案)"
+)
+_NAME_ROLES = (
+    rf"(?:{_JUVENILE_CASE_ROLE}|個案|案主|服務對象|社工|承辦社工|主責社工|承辦人員|主責人員|母親|父親|照顧者)"
+)
+_NAME_ROLE_NOTE = rf"\([ \t]*{_NAME_ROLES}[ \t]*\)"
+_NAME_END = r"(?=[ \t]*(?:$|[;|,。./、])|[ \t]+[\u3400-\u9fff]{2,10}[ \t]*:)"
+_NAME_EXCLUSIONS = re.compile(
+    r"^(?:不詳|不明|未知|未定|未填|待補|待填|待確認|未填寫|未提供|未記載|尚未提供|無資料|"
+    r"資料不詳|空白|匿名|保密|從缺|另見附件|見附件|不適用|同上|範例|示例|測試|本案|案主|"
+    r"個案|關係人|工作人員|主責人員|承辦人員|承辦人|社工|承辦社工|主責社工|"
+    r"案母|案父|案家|家屬|家長|母親|父親|照顧者)$"
+    r"|(?:中心|機構|協會|基金會|公司|醫院|診所|學校|國小|國中|高中|大學|幼兒園|公所|"
+    r"政府|社會局|社會處|服務站|支持站|社工組|社工室|輔導室|工作站|工作室|事務所|辦公處|單位|姓名)$"
+)
+_NAME_FIELD = _rule(
+    "姓名線索",
+    rf"(?m)(?<![\u3400-\u9fffA-Za-z0-9]){_NAME_LABEL}(?:[ \t]*:[ \t]*|[ \t]+)"
+    rf"({_NAME_TEXT})(?:[ \t]*{_NAME_ROLE_NOTE})?{_NAME_END}",
+    exclude=_NAME_EXCLUSIONS,
+)
+_NAME_BEFORE_ROLE = _rule(
+    "姓名線索",
+    rf"(?m)(?:^|(?<=[;|,。、]))[ \t]*({_NAME_TEXT})"
+    rf"(?:[ \t]*{_NAME_ROLE_NOTE}|[ \t]+{_NAME_ROLES}){_NAME_END}",
+    exclude=_NAME_EXCLUSIONS,
+)
+_NAME_CELL = _rule(
+    "姓名線索",
+    rf"(?m)^[ \t]*(?P<anchor>{_NAME_LABEL}(?:[ \t]*:)?)[ \t]*\n[ \t]*(?P<name>{_NAME_TEXT})[ \t]*$",
+    exclude=_NAME_EXCLUSIONS,
+)
+_NAME_BEFORE_ROLE_CELL = _rule(
+    "姓名線索",
+    rf"(?m)^[ \t]*(?P<name>{_NAME_TEXT})[ \t]*\n[ \t]*(?P<anchor>{_NAME_ROLE_NOTE}|{_JUVENILE_CASE_ROLE})[ \t]*$",
+    exclude=_NAME_EXCLUSIONS,
+)
 
 RULES = (
     _rule("電子郵件", r"[A-Za-z0-9.!#$%&\x27*+/=?^`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", _valid_email),
@@ -231,11 +276,36 @@ def _term_pattern(term):
     return re.compile(r"\s+".join(re.escape(part) for part in _fold_width(term).split()))
 
 
-def _hits(page_text):
-    for rule in RULES:
-        for match in rule.pattern.finditer(page_text):
+def _text_hits(text, rules):
+    for rule in rules:
+        for match in rule.pattern.finditer(text):
             group = 1 if match.lastindex else 0
-            yield rule, match.span(group), match.group(group)
+            value = match.group(group)
+            if rule.exclude is None or not rule.exclude.search(value):
+                yield rule, match.span(group), value
+
+
+def _hits(page_text):
+    yield from _text_hits(page_text.folded, (*RULES, _NAME_FIELD, _NAME_BEFORE_ROLE))
+    name_spans = set()
+    for rule in (_NAME_CELL, _NAME_BEFORE_ROLE_CELL):
+        for match in rule.pattern.finditer(page_text.folded):
+            name = match.group("name")
+            span = match.span("name")
+            if span in name_spans or rule.exclude.search(name):
+                continue
+            anchor = match.span("anchor")
+            regions = page_text.regions(min(span, anchor)) + page_text.regions(max(span, anchor))
+            if len(regions) != 2:
+                continue
+            left, right = map(fitz.Rect, regions)
+            vertical_overlap = min(left.y1, right.y1) - max(left.y0, right.y0)
+            gap = right.x0 - left.x1
+            # A colon supports a wider value cell when both blocks share the visual row.
+            max_gap = (20 if match.group("anchor").endswith(":") else 8) * left.height
+            if vertical_overlap >= min(left.height, right.height) * 0.6 and 0 <= gap <= max_gap:
+                name_spans.add(span)
+                yield rule, span, name
 
 
 def _overlap(left, right):
@@ -407,7 +477,7 @@ class Session:
             if not rect.is_empty:
                 self._append(Finding(index, "圖片區域（無 OCR）", "圖片待審", [list(rect)], "結構檢查", "需人工審核"))
 
-        for rule, span, matched in _hits(page_text.folded):
+        for rule, span, matched in _hits(page_text):
             finding = self._text_finding(index, span, rule.kind, "規則", rule.confidence(matched))
             if finding is None:
                 self.blockers.append(f"第 {index + 1} 頁有規則候選無法定位，無法匯出。")
@@ -474,7 +544,20 @@ class Session:
         self._append(Finding(page, captured or "手動框選區域", "手動框選", [list(selected)], "人工", "需人工審核"))
 
     def decide(self, index, decision, replacement="", reason=""):
-        finding = self.findings[index]
+        self.decide_many((index,), decision, replacement, reason)
+
+    def decide_many(self, indices, decision, replacement="", reason=""):
+        """Apply one decision to selected findings only after the whole batch is valid."""
+        try:
+            indices = tuple(indices)
+        except TypeError:
+            raise ReviewError("選取候選無效，請重新選取。") from None
+        if not indices:
+            return 0
+        if any(type(index) is not int or not 0 <= index < len(self.findings) for index in indices):
+            raise ReviewError("選取候選無效，請重新選取。")
+        indices = tuple(dict.fromkeys(indices))
+        selected = set(indices)
         if decision not in ("pending", "keep", "remove"):
             raise ReviewError("無法辨識這項審核決定。")
         if decision == "keep" and len(reason.strip()) < 2:
@@ -483,17 +566,27 @@ class Session:
         if len(replacement) > 60 or any(unicodedata.category(char).startswith("C") for char in replacement):
             raise ReviewError("替換文字上限為 60 個可顯示字元，請使用簡短代碼。")
         if decision == "remove":
-            if len(finding.rects) > 1 and replacement:
-                raise ReviewError("跨行候選可整段移除。替換請以逐行框選處理。")
-            for other in self.findings:
-                if other.id == finding.id or other.page != finding.page or other.decision != "remove":
-                    continue
-                if any(_overlap(a, b) for a in finding.rects for b in other.rects):
-                    raise ReviewError("與另一個已接受的項目重疊。請調整項目，並在重複項目註明由其他範圍處理。")
-        finding.decision = decision
-        finding.replacement = replacement if decision == "remove" else ""
-        finding.reason = reason.strip() if decision == "keep" else ""
-        self.page_reviewed.discard(finding.page)
+            removals = {}
+            for index, finding in enumerate(self.findings):
+                if index in selected or finding.decision == "remove":
+                    removals.setdefault(finding.page, []).append((index, finding))
+            for index in indices:
+                finding = self.findings[index]
+                if len(finding.rects) > 1 and replacement:
+                    raise ReviewError("跨行候選可整段移除。替換請以逐行框選處理。")
+                for other_index, other in removals[finding.page]:
+                    if other_index == index or (other_index in selected and other_index < index):
+                        continue
+                    if any(_overlap(a, b) for a in finding.rects for b in other.rects):
+                        raise ReviewError("與另一個已接受的項目重疊。請調整項目，並在重複項目註明由其他範圍處理。")
+
+        for index in indices:
+            finding = self.findings[index]
+            finding.decision = decision
+            finding.replacement = replacement if decision == "remove" else ""
+            finding.reason = reason.strip() if decision == "keep" else ""
+        self.page_reviewed.difference_update(self.findings[index].page for index in indices)
+        return len(indices)
 
     def ready(self):
         if self.blockers:
@@ -675,7 +768,7 @@ class Session:
                 failures.append("移除位置仍可擷取原文，或替換文字未能完整寫入。")
                 break
         keep = [item for item in items if item.decision == "keep"]
-        for _, span, term in _hits(output.folded):
+        for _, span, term in _hits(output):
             if not any(
                 normalized(term) in normalized(item.text)
                 and any(_overlap(a, b) for a in output.regions(span) for b in item.rects)
@@ -683,7 +776,9 @@ class Session:
             ):
                 failures.append("輸出重新掃描發現未經確認的規則候選。")
                 break
-        for term, hits in Counter(normalized(term) for _, _, term in _hits(_fold_width(other_text))).items():
+        # The plain-text parser can merge unrelated fields. Contextual names are
+        # rescanned with positions above, and selected terms are checked in both parsers.
+        for term, hits in Counter(normalized(term) for _, _, term in _text_hits(_fold_width(other_text), RULES)).items():
             if hits > sum(term in normalized(item.text) for item in keep):
                 failures.append("第二種擷取方式發現未經確認的規則候選。")
                 break

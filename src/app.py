@@ -5,16 +5,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
 import pymupdf as fitz
-from PySide6.QtCore import QDir, QRectF, QSignalBlocker, QStandardPaths, Qt, Signal
+from PySide6.QtCore import (
+    QDir, QEvent, QItemSelectionModel, QRectF, QSignalBlocker, QStandardPaths, Qt, Signal,
+)
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QGraphicsScene,
@@ -44,6 +48,8 @@ from vault import Vault, VaultError
 PRODUCT_NAME = "社工文件本機去識別化工具"
 DECISIONS = {"pending": "待審", "remove": "移除／替換", "keep": "保留"}
 COLORS = {"pending": "#ac5b00", "remove": "#b42328", "keep": "#206442"}
+SELECTION_COLOR = "#155bc5"
+REGION_LIMIT = "本頁有旋轉或裁切，候選定位與框選無法使用。請直接查看頁面。"
 FILE_DIALOG_OPTIONS = (
     QFileDialog.Option.DontUseNativeDialog
     | QFileDialog.Option.DontResolveSymlinks
@@ -51,26 +57,78 @@ FILE_DIALOG_OPTIONS = (
 )
 SYNTHETIC_SAMPLE_SHA256 = "8278d928e64d0e347996fe32ef92bcda65fdfd0be5ce0c4a7388cd755665d9b2"
 SYNTHETIC_SAMPLE_SIZE = 219412
+ZOOM_STEPS = (50, 75, 100, 125, 150, 200, 300, 400)
+MAX_RASTER_SIDE = 4096
+MAX_RASTER_PIXELS = 8_000_000
 
 
 class PageView(QGraphicsView):
     region = Signal(list)
+    zoom_changed = Signal()
 
     def __init__(self):
         super().__init__()
         self.setScene(QGraphicsScene(self))
         self.setBackgroundBrush(QColor("#e1e9ef"))
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.scale_factor = 1.35
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.scale_factor = 1.0
+        self.zoom_percent = 125
+        self._page = None
+        self._page_key = None
+        self._findings = ()
+        self._selected = None
+        self._rendering = False
         self.drag_start = None
         self.drag_item = None
         self.manual = False
+        self.selection_rect = None
 
-    def display(self, page, findings=()):
+    def display(self, page, findings=(), selected=None):
+        key = (id(page.parent), page.number)
+        center = self.pdf_center() if key == self._page_key else None
+        self._page = page
+        self._page_key = key
+        self._findings = tuple(findings)
+        self._selected = selected
+        self.redraw(center, focus_selected=True)
+
+    def pdf_center(self):
+        point = self.mapToScene(self.viewport().rect().center())
+        return point.x() / self.scale_factor, point.y() / self.scale_factor
+
+    def display_scale(self):
+        if self.zoom_percent is None:
+            return max(0.05, (self.viewport().width() - 8) / self._page.rect.width)
+        return (96 / 72) * self.zoom_percent / 100
+
+    def redraw(self, center=None, *, focus_selected=False):
+        if self._rendering or self._page is None or self._page.parent is None:
+            return False
+        self._rendering = True
+        try:
+            self.render_page(center, focus_selected=focus_selected)
+        finally:
+            self._rendering = False
+        self.zoom_changed.emit()
+        return True
+
+    def render_page(self, center, *, focus_selected):
+        page = self._page
         self.scene().clear()
         self.drag_start = None
         self.drag_item = None
-        self.scale_factor = min(1.35, 1800 / max(page.rect.width, page.rect.height))
+        self.selection_rect = None
+        display_scale = self.display_scale()
+        width, height = page.rect.width, page.rect.height
+        # Keep scene coordinates in raster pixels; PDF coordinates remain independent
+        # of screen density and the view transform. Leave room for pixel rounding.
+        self.scale_factor = min(
+            display_scale * max(1.0, self.devicePixelRatioF()),
+            (MAX_RASTER_SIDE - 1) / max(width, height),
+            math.sqrt((MAX_RASTER_PIXELS - 2 * MAX_RASTER_SIDE) / (width * height)),
+        )
         matrix = fitz.Matrix(self.scale_factor, self.scale_factor)
         with pdf_operation():
             pixmap = page.get_pixmap(
@@ -83,25 +141,74 @@ class PageView(QGraphicsView):
             pixmap.stride,
             QImage.Format.Format_RGB888,
         ).copy()
-        self.scene().addPixmap(QPixmap.fromImage(image))
+        item = self.scene().addPixmap(QPixmap.fromImage(image))
+        item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scene().setSceneRect(0, 0, pixmap.width, pixmap.height)
-        for finding in findings:
+        for finding in self._findings:
             pen = QPen(QColor(COLORS[finding.decision]), 1.5)
+            pen.setCosmetic(True)
             for rect in finding.rects:
                 x0, y0, x1, y1 = (value * self.scale_factor for value in rect)
-                self.scene().addRect(QRectF(x0, y0, x1 - x0, y1 - y0), pen)
-        self.fit_width()
+                box = QRectF(x0, y0, x1 - x0, y1 - y0)
+                self.scene().addRect(box, pen)
+                if finding is self._selected:
+                    if self.selection_rect is None:
+                        self.selection_rect = box
+                    self.highlight(box)
+        self.resetTransform()
+        self.scale(display_scale / self.scale_factor, display_scale / self.scale_factor)
+        if center is None:
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().minimum())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().minimum())
+        else:
+            self.centerOn(center[0] * self.scale_factor, center[1] * self.scale_factor)
+        if focus_selected:
+            self.focus_selection()
+
+    def set_zoom(self, percent):
+        if percent is not None and percent not in ZOOM_STEPS:
+            raise ValueError("不支援的頁面倍率")
+        center = self.pdf_center()
+        self.zoom_percent = percent
+        if not self.redraw(center):
+            self.zoom_changed.emit()
+
+    def zoom_in(self):
+        current = self.current_percent()
+        self.set_zoom(next((step for step in ZOOM_STEPS if step > current), ZOOM_STEPS[-1]))
+
+    def zoom_out(self):
+        current = self.current_percent()
+        self.set_zoom(next((step for step in reversed(ZOOM_STEPS) if step < current), ZOOM_STEPS[0]))
+
+    def current_percent(self):
+        if self.zoom_percent is not None:
+            return self.zoom_percent
+        return self.display_scale() * 100 * 72 / 96 if self._page is not None else 100
+
+    def highlight(self, box):
+        for color, width, layer in (("#ffffff", 6, 1), (SELECTION_COLOR, 3, 2)):
+            pen = QPen(QColor(color), width)
+            pen.setCosmetic(True)
+            self.scene().addRect(box, pen).setZValue(layer)
+
+    def focus_selection(self):
+        if self.selection_rect is not None:
+            self.centerOn(self.selection_rect.center())
 
     def fit_width(self):
-        width = self.scene().sceneRect().width()
-        if width > 0:
-            self.resetTransform()
-            factor = max(0.05, (self.viewport().width() - 8) / width)
-            self.scale(factor, factor)
+        self.set_zoom(None)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.fit_width()
+        if self.zoom_percent is None:
+            self.redraw(self.pdf_center())
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_page"):
+            self.redraw(self.pdf_center())
+        return result
 
     def mousePressEvent(self, event):
         if self.manual and event.button() == Qt.MouseButton.LeftButton:
@@ -135,6 +242,39 @@ class PageView(QGraphicsView):
             ])
 
 
+class ZoomControls(QWidget):
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.out_btn = QPushButton("−")
+        self.out_btn.setAccessibleName("縮小頁面")
+        self.in_btn = QPushButton("＋")
+        self.in_btn.setAccessibleName("放大頁面")
+        self.combo = QComboBox()
+        self.combo.setAccessibleName("頁面顯示倍率")
+        self.combo.addItem("符合寬度", None)
+        for step in ZOOM_STEPS:
+            self.combo.addItem(f"{step}%", step)
+        self.fit_btn = QPushButton("符合寬度")
+        for control in (self.out_btn, self.combo, self.in_btn, self.fit_btn):
+            row.addWidget(control)
+        row.addStretch()
+        self.out_btn.clicked.connect(view.zoom_out)
+        self.in_btn.clicked.connect(view.zoom_in)
+        self.fit_btn.clicked.connect(view.fit_width)
+        self.combo.currentIndexChanged.connect(lambda index: view.set_zoom(self.combo.itemData(index)))
+        view.zoom_changed.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        with QSignalBlocker(self.combo):
+            self.combo.setCurrentIndex(self.combo.findData(self.view.zoom_percent))
+        self.out_btn.setEnabled(self.view.current_percent() > ZOOM_STEPS[0])
+        self.in_btn.setEnabled(self.view.current_percent() < ZOOM_STEPS[-1])
+
+
 class FinalPreview(QDialog):
     def __init__(self, source, result, parent):
         super().__init__(parent)
@@ -152,10 +292,15 @@ class FinalPreview(QDialog):
         split = QSplitter()
         self.left = PageView()
         self.right = PageView()
-        for title, view in (("原始頁面", self.left), ("輸出頁面", self.right)):
+        self.left_zoom = ZoomControls(self.left)
+        self.right_zoom = ZoomControls(self.right)
+        for title, view, zoom in (
+            ("原始頁面", self.left, self.left_zoom), ("輸出頁面", self.right, self.right_zoom)
+        ):
             panel = QWidget()
             pane = QVBoxLayout(panel)
             pane.addWidget(QLabel(title))
+            pane.addWidget(zoom)
             pane.addWidget(view)
             split.addWidget(panel)
             split.setStretchFactor(split.count() - 1, 1)
@@ -240,7 +385,12 @@ class Window(QMainWindow):
         layout.addLayout(toolbar)
         self.status = QLabel("請匯入隨附的虛構範例 PDF，匯入後會自動執行規則掃描。")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.blockers_btn = QPushButton("查看匯出限制")
+        self.blockers_btn.clicked.connect(self.show_blockers)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.blockers_btn)
+        layout.addLayout(status_row)
 
         split = QSplitter()
         split.addWidget(self.create_page_panel())
@@ -276,6 +426,8 @@ class Window(QMainWindow):
         layout.addLayout(nav)
 
         self.view = PageView()
+        self.zoom_controls = ZoomControls(self.view)
+        layout.addWidget(self.zoom_controls)
         layout.addWidget(self.view, 1)
         self.manual = QCheckBox("框選區域")
         self.page_check = QCheckBox("本頁全文已複核")
@@ -284,6 +436,10 @@ class Window(QMainWindow):
         controls.addWidget(self.page_check)
         controls.addStretch()
         layout.addLayout(controls)
+        self.page_note = QLabel(REGION_LIMIT)
+        self.page_note.setWordWrap(True)
+        self.page_note.hide()
+        layout.addWidget(self.page_note)
 
         self.prev.clicked.connect(lambda: self.go(-1))
         self.next.clicked.connect(lambda: self.go(1))
@@ -296,18 +452,32 @@ class Window(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.addWidget(QLabel("② 規則掃描與候選清單"))
-        legend = QLabel("橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
+        legend = QLabel("藍框：目前選取　橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
         legend.setWordWrap(True)
         layout.addWidget(legend)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["頁", "類型", "判讀", "原文／區域", "狀態"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         for column, width in ((0, 36), (1, 108), (2, 95), (4, 88)):
             self.table.setColumnWidth(column, width)
         layout.addWidget(self.table, 1)
+
+        selection = QHBoxLayout()
+        self.selection_status = QLabel("尚未選取候選。")
+        self.selection_status.setAccessibleName("候選選取數量")
+        self.selection_status.setWordWrap(True)
+        self.select_all_btn = QPushButton("全選候選")
+        self.clear_selection_btn = QPushButton("取消選取")
+        selection.addWidget(self.selection_status, 1)
+        selection.addWidget(self.select_all_btn)
+        selection.addWidget(self.clear_selection_btn)
+        layout.addLayout(selection)
+        selection_hint = QLabel("按住 Ctrl 點選多筆；Shift 可選連續範圍。下方動作會套用全部選取項目。")
+        selection_hint.setWordWrap(True)
+        layout.addWidget(selection_hint)
 
         layout.addWidget(QLabel("③ 人工補充與審核"))
         reminder = QLabel(
@@ -358,6 +528,9 @@ class Window(QMainWindow):
         layout.addLayout(actions)
 
         self.table.itemSelectionChanged.connect(self.select)
+        self.table.itemClicked.connect(lambda _: self.view.focus_selection())
+        self.select_all_btn.clicked.connect(self.select_all_candidates)
+        self.clear_selection_btn.clicked.connect(self.clear_selected_candidates)
         self.accept_btn.clicked.connect(lambda: self.decide("remove"))
         self.keep_btn.clicked.connect(lambda: self.decide("keep"))
         self.reset_btn.clicked.connect(lambda: self.decide("pending"))
@@ -379,6 +552,25 @@ class Window(QMainWindow):
 
     def error(self, message):
         QMessageBox.warning(self, "需要處理", message)
+
+    def show_blockers(self):
+        if not self.session or not self.session.blockers:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("PDF 匯出限制")
+        dialog.resize(540, 280)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit("\n".join(self.session.blockers))
+        details.setAccessibleName("PDF 匯出限制")
+        details.setReadOnly(True)
+        layout.addWidget(details)
+        close = QPushButton("關閉")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        try:
+            dialog.exec()
+        finally:
+            delete(dialog)
 
     def guarded(self, action):
         try:
@@ -421,18 +613,84 @@ class Window(QMainWindow):
         self.replacement.clear()
         self.reason.clear()
 
+    def selected_rows(self):
+        return sorted(index.row() for index in self.table.selectionModel().selectedRows())
+
+    def selected_row(self):
+        rows = self.selected_rows()
+        current = self.table.currentRow()
+        return current if current in rows else rows[0] if rows else -1
+
+    def set_selected_rows(self, rows, current=None):
+        rows = sorted(set(row for row in rows if 0 <= row < self.table.rowCount()))
+        flags = QItemSelectionModel.SelectionFlag
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            self.table.setCurrentCell(-1, -1)
+            selection = self.table.selectionModel()
+            for row in rows:
+                selection.select(self.table.model().index(row, 0), flags.Select | flags.Rows)
+            if rows:
+                self.table.setCurrentCell(current if current in rows else rows[0], 0, flags.NoUpdate)
+
+    def select_all_candidates(self):
+        self.set_selected_rows(range(self.table.rowCount()), self.table.currentRow())
+        self.table.setFocus()
+        self.select()
+
+    def clear_selected_candidates(self):
+        self.set_selected_rows(())
+        self.select()
+
+    def page_supports_regions(self):
+        if self.session is None:
+            return False
+        page = self.session.doc[self.page]
+        return page.rotation == 0 and page.cropbox == page.mediabox
+
     def refresh_controls(self):
         has_session = self.session is not None
-        can_edit = has_session and not self.session.blockers
-        selected = can_edit and self.table.currentRow() >= 0
-        for control in (self.manual, self.page_check, self.term, self.add_btn):
-            control.setEnabled(can_edit)
+        blocked = has_session and bool(self.session.blockers)
+        can_export = has_session and not blocked
+        rows = self.selected_rows()
+        row = self.selected_row()
+        selected = has_session and bool(rows)
+        can_frame = self.page_supports_regions()
+        if not can_frame:
+            self.manual.setChecked(False)
+        self.manual.setEnabled(can_frame)
+        self.page_note.setVisible(has_session and not can_frame)
+        for control in (self.page_check, self.term, self.add_btn):
+            control.setEnabled(has_session)
+        self.page_check.setText("本頁可見內容已複核" if blocked else "本頁全文已複核")
         for control in (self.replacement, self.reason, self.accept_btn, self.keep_btn, self.reset_btn):
             control.setEnabled(selected)
+        self.select_all_btn.setEnabled(has_session and bool(self.session.findings))
+        self.clear_selection_btn.setEnabled(selected)
+        if selected:
+            pages = {self.session.findings[index].page for index in rows}
+            self.selection_status.setText(f"已選取 {len(rows)} 筆，跨 {len(pages)} 頁。")
+        else:
+            self.selection_status.setText("尚未選取候選。")
+        multiple = len(rows) > 1
+        self.replacement.setPlaceholderText(
+            "共用替換文字，套用所有選取項目；留空即移除。"
+            if multiple else "替換文字，例如 P001。留空即移除。"
+        )
+        self.reason.setPlaceholderText(
+            "共用保留理由，套用所有選取項目；報告不會收錄。"
+            if multiple else "保留理由僅供本次審核，報告不會收錄"
+        )
+        self.accept_btn.setToolTip("替換文字會共用於全部選取項目；留空會移除選取範圍。")
+        self.keep_btn.setToolTip("全部選取項目會使用同一個保留理由。")
         self.lock_btn.setEnabled(self.vault is not None)
-        self.code_btn.setEnabled(selected and self.vault is not None)
+        self.code_btn.setEnabled(
+            can_export and len(rows) == 1 and self.vault is not None
+            and self.session.findings[row].kind not in {"圖片待審", "手動框選"}
+        )
         self.prev.setEnabled(has_session and self.page > 0)
         self.next.setEnabled(has_session and self.page + 1 < len(self.session.doc))
+        self.blockers_btn.setVisible(has_session and len(self.session.blockers) > 1)
         self.export_btn.setEnabled(False)
         if not has_session:
             return
@@ -440,24 +698,36 @@ class Window(QMainWindow):
         n_pages = len(session.doc)
         pending = sum(finding.decision == "pending" for finding in session.findings)
         reviewed = len(session.page_reviewed)
-        self.export_btn.setEnabled(can_edit and pending == 0 and reviewed == n_pages)
+        self.export_btn.setEnabled(can_export and pending == 0 and reviewed == n_pages)
+        review_label = "可見內容已複核" if blocked else "全文已複核"
+        summary = (
+            f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
+            f"{review_label} {reviewed} / {n_pages} 頁。"
+        )
         if session.blockers:
-            self.status.setText("此 PDF 可檢視，禁止匯出。\n" + "\n".join(session.blockers))
-        else:
-            self.status.setText(
-                f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
-                f"全文已複核 {reviewed} / {n_pages} 頁。"
+            summary = (
+                "此 PDF 可複核／不能匯出。複核決定僅保留於本次開啟，如需匯出，請改用支援的 PDF。\n"
+                f"{session.blockers[0]}\n{summary}"
             )
+        self.status.setText(summary)
 
     def refresh_table(self):
+        rows = self.selected_rows()
+        current = self.selected_row()
         with QSignalBlocker(self.table):
             self.table.setRowCount(len(self.session.findings))
+            image_numbers = {}
             for row, finding in enumerate(self.session.findings):
+                description = finding.text
+                if finding.kind == "圖片待審":
+                    number = image_numbers.get(finding.page, 0) + 1
+                    image_numbers[finding.page] = number
+                    description = f"第 {finding.page + 1} 頁｜圖片 {number}"
                 fields = (
                     str(finding.page + 1),
                     finding.kind,
                     finding.confidence,
-                    finding.text,
+                    description,
                     DECISIONS[finding.decision],
                 )
                 for column, field in enumerate(fields):
@@ -465,20 +735,27 @@ class Window(QMainWindow):
                     if column == 4:
                         item.setForeground(QColor(COLORS[finding.decision]))
                     self.table.setItem(row, column, item)
+        self.set_selected_rows(rows, current)
         self.refresh_controls()
 
     def render(self):
         if not self.session:
             return
         page = self.session.doc[self.page]
-        findings = (finding for finding in self.session.findings if finding.page == self.page)
-        self.view.display(page, findings if not self.session.blockers else ())
+        if self.page_supports_regions():
+            row = self.selected_row()
+            selected = self.session.findings[row] if row >= 0 else None
+            findings = (finding for finding in self.session.findings if finding.page == self.page)
+            self.view.display(page, findings, selected)
+        else:
+            self.view.display(page)
         self.page_label.setText(f"{self.page + 1} / {len(self.session.doc)}")
         with QSignalBlocker(self.page_check):
             self.page_check.setChecked(self.page in self.session.page_reviewed)
         self.refresh_controls()
 
     def set_manual(self, enabled):
+        enabled = enabled and self.page_supports_regions()
         self.view.manual = enabled
         self.view.viewport().setCursor(
             Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
@@ -494,6 +771,8 @@ class Window(QMainWindow):
             self.guarded(self.render)
 
     def review_page(self, checked):
+        if not self.session:
+            return
         if checked:
             self.session.page_reviewed.add(self.page)
         else:
@@ -501,36 +780,53 @@ class Window(QMainWindow):
         self.refresh_controls()
 
     def select(self):
-        row = self.table.currentRow()
+        rows = self.selected_rows()
+        row = self.selected_row()
         if not self.session or row < 0:
             self.clear_editor()
-            self.refresh_controls()
+            self.guarded(self.render)
             return
         finding = self.session.findings[row]
         self.page = finding.page
-        self.original.setPlainText(f"{finding.text}\n來源：{finding.source}")
-        self.replacement.setText(finding.replacement)
-        self.reason.setText(finding.reason)
+        details = [self.table.item(row, 3).text(), f"來源：{finding.source}"]
+        if len(rows) > 1:
+            details.insert(0, f"已選取 {len(rows)} 筆；目前檢視第 {finding.page + 1} 頁的這筆候選。")
+        if finding.kind == "圖片待審":
+            details.append("圖片未使用 OCR，請直接檢查文字、人物與其他識別線索。")
+        if not self.page_supports_regions():
+            details.append(REGION_LIMIT)
+        elif finding.kind == "圖片待審":
+            details.append("移除／替換會處理整個圖片框內的內容。如需處理局部，請在該處框選。")
+        self.original.setPlainText("\n".join(details))
+        replacements = {self.session.findings[index].replacement for index in rows}
+        reasons = {self.session.findings[index].reason for index in rows}
+        self.replacement.setText(next(iter(replacements)) if len(replacements) == 1 else "")
+        self.reason.setText(next(iter(reasons)) if len(reasons) == 1 else "")
         self.guarded(self.render)
-        if finding.rects and not self.session.blockers:
-            x0, y0, x1, y1 = finding.rects[0]
-            scale = self.view.scale_factor / 2
-            self.view.centerOn((x0 + x1) * scale, (y0 + y1) * scale)
 
     def decide(self, state):
-        row = self.table.currentRow()
-        if not self.session or row < 0:
+        rows = self.selected_rows()
+        if not self.session or not rows:
             return
 
         def action():
-            self.session.decide(row, state, self.replacement.text(), self.reason.text())
+            try:
+                count = self.session.decide_many(
+                    rows, state, self.replacement.text(), self.reason.text()
+                )
+            except ReviewError as error:
+                if len(rows) > 1:
+                    raise ReviewError(f"所選 {len(rows)} 筆均未變更。\n{error}") from error
+                raise
             self.refresh_table()
             self.select()
+            self.search_status.setText(f"已將 {count} 筆設為「{DECISIONS[state]}」。請重新確認相關頁面。")
+            self.search_status.show()
 
         self.guarded(action)
 
     def add_term(self):
-        if not self.session or self.session.blockers:
+        if not self.session:
             return
 
         def action():
@@ -543,15 +839,15 @@ class Window(QMainWindow):
                 self.table.setCurrentCell(previous_count, 0)
                 self.term.clear()
             self.search_status.setText(
-                f"已加入 {added} 個位置，可逐筆決定。"
-                if added else "沒有找到新位置。可確認搜尋詞，或在頁面上框選。"
+                f"已加入 {added} 個位置，可多筆選取後套用決定。"
+                if added else "沒有找到新位置。可確認搜尋詞，或前往可框選的頁面標記。"
             )
             self.search_status.show()
 
         self.guarded(action)
 
     def add_region(self, rect):
-        if not self.session or self.session.blockers:
+        if not self.page_supports_regions():
             return
 
         def action():
@@ -626,8 +922,10 @@ class Window(QMainWindow):
         self.refresh_controls()
 
     def get_code(self):
-        row = self.table.currentRow()
-        if not self.vault or not self.session or row < 0:
+        if len(self.selected_rows()) != 1:
+            return
+        row = self.selected_row()
+        if not self.vault or not self.session or self.session.blockers or row < 0:
             return
         finding = self.session.findings[row]
         if finding.kind in {"圖片待審", "手動框選"}:
@@ -722,7 +1020,10 @@ def self_test(app, window, sample_path, output_path):
     """Exercise the real window with the release's synthetic sample."""
     output = local_path(output_path)
     output.mkdir(parents=True, exist_ok=True)
-    report = {"status": "failed", "scope": "synthetic PDF import and desktop review controls"}
+    report = {
+        "status": "failed", "version": VERSION,
+        "scope": "synthetic PDF import and single/batch desktop review controls",
+    }
     if any(output.iterdir()):
         return 1
     try:
@@ -743,13 +1044,26 @@ def self_test(app, window, sample_path, output_path):
             or window.table.rowCount() != findings
         ):
             raise RuntimeError
+        window.select_all_btn.click()
+        if len(window.selected_rows()) != findings:
+            raise RuntimeError
+        window.reason.setText("合成自測：批次保留確認")
+        window.keep_btn.click()
+        if any(finding.decision != "keep" for finding in window.session.findings):
+            raise RuntimeError
+        window.reset_btn.click()
+        if any(finding.decision != "pending" for finding in window.session.findings):
+            raise RuntimeError
+        window.clear_selection_btn.click()
+        if window.selected_rows():
+            raise RuntimeError
         window.next.click()
         window.page_check.click()
         if window.page != 1 or 1 not in window.session.page_reviewed or window.export_btn.isEnabled():
             raise RuntimeError
         if not window.grab().save(str(output / "packaged_ui.png")):
             raise RuntimeError
-        report.update(status="passed", pages=pages, findings=findings)
+        report.update(status="passed", pages=pages, findings=findings, batch_review_controls=True)
     except Exception:
         report["error_code"] = "E-SELF-TEST"
     (output / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

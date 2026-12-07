@@ -2,9 +2,10 @@
 
 - **專案名稱及用途**　社工文件本機去識別化工具，供臺灣社工在本機掃描、複核並另存 PDF。採規則提示與人工決策，試用和驗收限合成資料。
 - **GitHub Repository**　[milkpufftw-arch/de-identification](https://github.com/milkpufftw-arch/de-identification)，預設分支為 `main`。
-- **目前開發版本**　程式內部版本 `1.0.0`，對外名稱為 v1.0 Windows x64 候選版。正式 Release 尚未建立。
-- **最近一次更新日期**　2026-12-03（臺灣時間）。
-- **此份交接的基準**　`fix/windows-save-and-metadata` 從治理分支的 [8355a319f0c53d5fd285ce538a985dccb9485032](https://github.com/milkpufftw-arch/de-identification/commit/8355a319f0c53d5fd285ce538a985dccb9485032) 開出。兩項修正以獨立 PR 審閱。接手時核對最新分支與 PR 的基準及 SHA。
+- **目前開發版本**　程式內部版本 `1.1.0`，對外名稱為 v1.1.0 Windows x64 批次複核候選版。正式 Release 尚未建立。
+- **最近一次更新日期**　2026-12-07（臺灣時間）。
+- **此份交接的基準**　`feat/batch-candidate-review` 接續本機預覽清晰度修正提交 `293045fc1599328a835e42525536fd7f716d415c`；公開接手基準為 `fix/pdf-review-navigation` 提交 [31b53c936f5f0369d855ffd6f5ba68d49b958d9f](https://github.com/milkpufftw-arch/de-identification/commit/31b53c936f5f0369d855ffd6f5ba68d49b958d9f)。本分支保存先前尚未推送的清晰度修改與本次批次功能。接手時重新核對遠端分支及 SHA。
+- **已保存的受測程式**　[feat/batch-candidate-review](https://github.com/milkpufftw-arch/de-identification/tree/feat/batch-candidate-review) 的程式提交為 [a8b481fc124faf640a29ca083682832505a165a1](https://github.com/milkpufftw-arch/de-identification/commit/a8b481fc124faf640a29ca083682832505a165a1)，[PR #4](https://github.com/milkpufftw-arch/de-identification/pull/4) 待審閱。後續驗證文件更新不改變該次建置程式；尚未合併至 `main` 或建立正式 Release。
 
 ## 專案架構及使用技術
 
@@ -21,16 +22,31 @@
 
 ## 已完成功能
 
-- PDF 本機匯入及頁面檢視，規則式辨識聯絡資訊、證號、地址、日期及其他可能識別線索。
+- PDF 本機匯入及頁面檢視，規則式辨識聯絡資訊、證號、地址、日期、帶欄位提示的姓名及其他可能識別線索。
 - 全文人工搜尋、區域框選、保留註記、實質移除或代碼替換，以及兩階段逐頁複核。
 - PDF 重建與重新掃描、原檔防覆寫、另存輸出 PDF 和無原文的檢核 JSON，以及可選的本機加密人物代碼庫。
-- GitHub Actions 已產出 Windows x64 候選 ZIP、對應專案原始碼 ZIP 及 SHA-256，並通過 Windows Server 2022 解壓啟動及 EXE 防火牆封鎖測試。[候選包建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/runs/45927388837)
+- GitHub Actions 已產出 v1.1.0 Windows x64 候選 ZIP、對應專案原始碼 ZIP 及 SHA-256，並通過 Windows Server 2022 解壓啟動及 EXE 防火牆封鎖測試。[本次候選包建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/runs/47743607751)
 
 ## 進行中與最近一次重要開發成果
 
+- **候選批次處理**　清單改為多選，支援 Ctrl／Shift、全選、取消選取與選取計數。既有三個決策按鈕可套用所有選取項目；同一替換文字或保留理由會共用。單人人物代碼功能限制單選。跨頁批次只撤銷受影響頁的全文確認，結構匯出限制維持有效。
+- **批次一致性**　`Session.decide_many` 在變更前檢查整批，包含與既有移除範圍及同批項目的重疊。任何驗證失敗都保留原有決策、原因、替換文字與逐頁確認狀態。單筆操作共用同一驗證路徑。
+- **本次測試**　新增 6 項引擎與 6 項 GUI 回歸測試，均通過。完整 61 項在 GitHub Windows runner 執行，60 通過、1 項 Linux 專用測試跳過、0 失敗。受限本機先前有 1 項既有 ACL 子案例因未實際拒絕寫入而失敗，原斷言保留；該案例已在真實 Windows CI 通過。CI 建置、解壓 EXE 自測與防火牆封鎖下的 EXE 自測均成功。所有測試限程式產生或附帶的合成資料。[驗證範圍](docs/batch-review-2026-12-07.md)
+- **本次產物核對**　下載同次 CI 產物，核對外層 ZIP 與 `SHA256SUMS.txt` 中兩個內層 ZIP 的 SHA-256。完整解壓後 256 個檔案逐一核對大小與 SHA-256 均相符。本機解壓及桌面安裝位置的 EXE 離屏自測結束碼皆為 0；安裝位置自測以非管理員權杖執行，顯示版本 1.1.0、5 頁、20 筆候選、批次控制通過，附帶合成 PDF 雜湊不變。
+- **交付狀態**　README、CHANGELOG、引擎、介面、測試與 Windows 打包版本已更新至 1.1.0；程式及 PR 已保存於 GitHub。本機以獨立 1.1.0 版本資料夾放置完整 256 個檔案，逐一核對 SHA-256 相符；桌面捷徑已備份並切換，回讀目標及工作目錄正確。既有合成測試輸出 PDF、JSON 雜湊維持不變。自動操作工具未列出本次啟動的新版可見視窗，原生互動複驗標記未測，不將此階段視為正式發行或完整 Windows 人工驗收。
+
+以下為 v1.0 與先前修正的歷史紀錄，不代表 v1.1.0 重新完成相同的全部人工驗收。
+
+- **預覽清晰度修正**　Windows 本機候選包匯入合成 PDF 後，窄欄位的強制符合寬度使文字難以閱讀。主頁與前後比對新增 50%～400% 縮放、預設 125% 與符合寬度；倍率變更依螢幕密度重新點陣化，並保持候選定位與手動框選的 PDF 座標。
+- **本次 Windows 離屏驗證**　新增 8 項縮放、座標、DPI 切換與按鈕邊界回歸測試；先確認未修正時測試失敗。最終完整執行 49 項，48 項通過、0 項失敗、1 項 Linux 專用測試跳過。受限執行環境無法正確施加 ACL 拒寫規則，該既有測試及完整套件改在受限環境外重跑後通過。PyInstaller Windows x64 建置成功，ZIP 解壓後 EXE 自測結束碼 0，載入 5 頁、20 筆候選。自測只涵蓋匯入與部分桌面控制，不代表完整人工匯出驗收。
+- **本次清晰度實機複驗**　關閉原候選程式後，從新 ZIP 的獨立解壓位置開啟修正版。Windows 原生介面與中文字型正常；匯入附帶合成 PDF，以 125% 查看第 1～4 頁，切頁保留倍率；第 4 頁可放大至 150%，文字清晰可讀。完整人工預覽／另存仍待續，不能列為全項驗收完成。原合成 PDF SHA-256 維持 `8278d928e64d0e347996fe32ef92bcda65fdfd0be5ce0c4a7388cd755665d9b2`。
+- **本次本機候選產物**　Windows ZIP `SocialWorkPrivacyTool-Windows-x64-v1.0-test.zip` SHA-256：`bef3d7399e255926315c47336d0b85e834844bf38a2f42064cc94c0ae1871b86`；原始碼 ZIP SHA-256：`ab79dc2708d83d59406f4c01335ede23a303e919c9048d2e9ccd6439e5900caf`。這是本機修正版候選，尚未發布正式 Release。管理交接文件在打包後補記本段驗證結果。
+- **本次實機狀態**　原候選包 Actions run `47234954089` 的外層與內層 SHA-256 核對相符，附帶 PDF 顯示 5 頁、20 筆候選。已驗證姓名及圖片定位與候選跨頁；因使用者發現預覽不清晰而中止該次驗收。原候選包的全頁預覽／另存尚未完成，不應列為完整通過。舊版資料夾、原始 PDF、既有輸出報告及代碼庫未清理。
 - **產品**　v1.0 候選包處於 Windows 驗收及發行準備階段。2026-11-27 的本機驗收用合成 PDF 完成匯入、候選決策、預覽與另存，原檔 SHA-256 維持相同。33 項紀錄為 **19 項通過、2 項失敗、12 項未測**。候選包來自 `4df050e343fd7a3cf082f87b9ea39652ff78612e`。[實機逐項紀錄](docs/windows-acceptance-2026-11-27.md)
 - **交接**　`docs/project-governance` 分支建立永久開發、保存與交付規範，供專案擁有者經 PR 審閱。[開發規範](AGENTS.md)
-- **本次修正**　另存對話框以本機使用者資料夾為預設選項，來源中繼資料存在旗標採計兩套現有解析器。兩項修正的互動複驗須使用重新建置的 EXE。
+- **本次修正**　加入姓名線索、圖片選取標示與定位。因透明遮罩等結構限制無法匯出時，仍可操作適合的搜尋和複核功能。結構匯出檢查維持有效。
+- **本次驗證**　Linux 回歸測試 40 項通過、0 項失敗、1 項 Windows 專屬測試跳過。合成 PDF 驗證姓名欄位、同列位置、圖片定位、有透明遮罩時的可見內容複核，以及所有候選完成審核後依然不能繞過匯出限制。
+- **前次修正**　另存對話框以本機使用者資料夾為預設選項，來源中繼資料存在旗標採計兩套現有解析器。互動複驗須使用重新建置的 EXE。
 - **修正分支驗證**　2026-12-03 在 Linux 執行回歸測試，36 項通過、0 項失敗、1 項 Windows 專屬測試跳過。使用不同啟動目錄驗證 Qt 另存對話框，並用五頁合成 PDF 驗證來源旗標、未輸出原始中繼資料及原檔雜湊不變。
 - **交接分支驗證**　2026-12-02 在 Linux 重跑自動測試，33 項通過、0 項失敗、1 項 Windows 專屬測試跳過。GUI 自我測試讀入合成 PDF 共 5 頁、18 筆候選。文件連結及忽略規則檢查通過。
 - **證據位置**　歷史 Linux 自動測試、Windows Actions 與本機互動驗收分開記錄。Actions 產物有保存期限，若需重建曾驗收的候選版本，從對應提交依建置指引重建並記錄新產物雜湊。[測試結果](docs/test-results.md) · [建置與發行](docs/build-and-release.md)
@@ -62,8 +78,8 @@ QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/python -m unittest discover -
 QT_QPA_PLATFORM=offscreen .venv/bin/python src/app.py --self-test samples/synthetic_test.pdf "$(mktemp -d)"
 ```
 
-Linux 自我測試的合成樣本應顯示 5 頁、18 筆候選。確認測試的結束碼為 0，並檢查輸出目錄的 `result.json`。Windows 開發、打包及防火牆測試請參考 [建置與發行](docs/build-and-release.md)。
+Linux 自我測試的合成樣本應顯示 5 頁、20 筆候選。確認測試的結束碼為 0，並檢查輸出目錄的 `result.json`。Windows 開發、打包及防火牆測試請參考 [建置與發行](docs/build-and-release.md)。
 
 ## 下一階段建議
 
-審閱兩項修正及其回歸證據後，用包含本次修正的候選 ZIP 在乾淨 Windows 10／11 複驗兩項問題，再對照實機清單完成剩餘驗收與授權查核。將使用的提交、測試條件、結果和產物雜湊更新到本文件及驗收紀錄。
+使用新候選 ZIP 及合成 PDF，在 Windows 實機複驗姓名候選、圖片定位，以及有特殊結構時的複核操作與匯出限制。再對照實機清單完成前次另存與來源旗標等剩餘驗收。將提交、測試條件、結果和產物雜湊更新到本文件及驗收紀錄。
