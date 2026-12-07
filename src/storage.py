@@ -44,3 +44,36 @@ def local_path(path: str | os.PathLike[str]) -> Path:
         if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError(error)
     return selected
+
+
+def directory_accepts_new_files(directory: Path) -> bool:
+    """Check a validated local directory without creating a probe file."""
+    if os.name != "nt":
+        return os.access(directory, os.W_OK | os.X_OK)
+
+    from ctypes import WinDLL, c_void_p
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [LPCWSTR, DWORD, DWORD, c_void_p, DWORD, DWORD, HANDLE]
+    create_file.restype = HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [HANDLE]
+    close_handle.restype = BOOL
+
+    # os.access() does not test Windows directory ACLs. Ask for FILE_ADD_FILE
+    # on the existing directory itself, sharing access and avoiding reparse points.
+    add_file = 0x0002
+    share_read_write_delete = 0x0007
+    open_existing = 3
+    open_directory = 0x02000000
+    open_reparse_point = 0x00200000
+    handle = create_file(
+        str(directory), add_file, share_read_write_delete, None, open_existing,
+        open_directory | open_reparse_point, None,
+    )
+    if handle is None or handle == c_void_p(-1).value:
+        return False
+    close_handle(handle)
+    return True

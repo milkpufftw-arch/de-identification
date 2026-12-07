@@ -1,4 +1,4 @@
-"""PDF review regression cases using only generated data."""
+"""PDF review regression cases using only synthetic data."""
 
 import hashlib
 import io
@@ -51,6 +51,33 @@ class EngineTests(unittest.TestCase):
         session.page_reviewed.update(range(len(session.doc)))
         return session
 
+    def batch_session(self, *, wrap_second=False):
+        source = self.root / "synthetic-batch.pdf"
+        names = ("Fictional Alpha", "Fictional Beta", "Fictional Gamma")
+        with fitz.open() as document:
+            for index, name in enumerate(names):
+                page = document.new_page()
+                if wrap_second and index == 1:
+                    page.insert_text((55, 65), "Fictional")
+                    page.insert_text((55, 90), "Beta")
+                else:
+                    page.insert_text((55, 65), name)
+                page.insert_text((55, 120), "Synthetic service narrative remains.")
+            document.save(source)
+        session = self.session(source)
+        for name in names:
+            self.assertEqual(session.add_term(name), 1)
+        self.assertEqual(len(session.findings), 3)
+        self.assertEqual([item.page for item in session.findings], [0, 1, 2])
+        return session
+
+    @staticmethod
+    def review_snapshot(session):
+        return (
+            [(item.decision, item.replacement, item.reason) for item in session.findings],
+            set(session.page_reviewed),
+        )
+
     def variant(self, name, change, **save_options):
         result = self.root / (name + ".pdf")
         with fitz.open(self.source) as doc:
@@ -83,6 +110,109 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(findings["DEMO-42"], ("服務識別碼", "需人工審核"))
         self.assertEqual(findings["家庭暴力"], ("敏感資訊提示", "需人工審核"))
         self.assertTrue(all(item.decision == "pending" for item in session.findings))
+
+    def test_contextual_name_hints_select_only_the_names(self):
+        result = self.root / "contextual-names.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for y, line in (
+                (65, "案主姓名：　許霧芒；主責人員: 葉朔禾"),
+                (90, "岑霂央（承辦社工）"),
+                (115, "安弦舟 社工"),
+                (140, "承辦人員：未提供"),
+                (165, "社工姓名：示例基金會"),
+                (190, "主責社工：星橋中心"),
+                (215, "本案（社工）"),
+                (240, "本案社工完成會談。"),
+                (265, "服務紀錄提到岑霂央。"),
+                (290, "案主姓名：長輩與其他人員同行。"),
+                (395, "江霜禾　逆境少年個案"),
+                (425, "本案 少年個案"),
+                (455, "村里辦公處（社工）"),
+                (615, "姓名：家長姓名"),
+            ):
+                page.insert_text((55, y), line, fontname="china-t")
+            page.insert_text((55, 315), "姓名", fontname="china-t")
+            page.insert_text((125, 315), "凌露陶", fontname="china-t")
+            page.insert_text((55, 340), "承辦人員：", fontname="china-t")
+            page.insert_text((125, 365), "朱雲芷", fontname="china-t")
+            page.insert_text((55, 490), "謝冬梨", fontname="china-t")
+            page.insert_text((125, 490), "非行少年個案", fontname="china-t")
+            page.insert_text((55, 520), "主責人員", fontname="china-t")
+            page.insert_text((125, 520), "劉秋苓（主責社工）", fontname="china-t")
+            page.insert_text((55, 550), "案主姓名", fontname="china-t")
+            page.insert_text((125, 550), "邱泉芽", fontname="china-t")
+            page.insert_text((195, 550), "少年個案", fontname="china-t")
+            page.insert_text((55, 580), "承辦人員", fontname="china-t")
+            page.insert_text((440, 580), "黃暮渚", fontname="china-t")
+            doc.save(result)
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        expected = {
+            "許霧芒", "葉朔禾", "岑霂央", "安弦舟", "凌露陶", "江霜禾", "謝冬梨", "劉秋苓", "邱泉芽",
+        }
+        self.assertCountEqual([item.text for item in session.findings], expected)
+        for item in session.findings:
+            self.assertEqual((item.kind, item.confidence), ("姓名線索", "需人工審核"))
+            self.assertEqual(item.decision, "pending")
+            start, end = item.occurrence
+            self.assertEqual(session.texts[0][start:end], item.text)
+            self.assertEqual(len(item.rects), 1)
+            self.assertEqual(session.doc[0].get_textbox(fitz.Rect(item.rects[0])), item.text)
+        self.assertEqual(session.add_term("岑霂央"), 1)
+        self.assertEqual(session.findings[-1].kind, "手動文字")
+
+    def test_contextual_name_keep_redaction_and_output_rescan(self):
+        result = self.root / "name-decisions.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((55, 65), "案主姓名：許霧芒", fontname="china-t")
+            page.insert_text((55, 95), "主責人員", fontname="china-t")
+            page.insert_text((125, 95), "許霧芒", fontname="china-t")
+            page.insert_text((55, 125), "岑霂央（承辦社工）", fontname="china-t")
+            page.insert_text((55, 155), "姓名：", fontname="china-t")
+            page.insert_text((245, 155), "陸星芃", fontname="china-t")
+            page.insert_text((55, 185), "承辦人員", fontname="china-t")
+            page.insert_text((440, 185), "黃暮渚", fontname="china-t")
+            doc.save(result)
+        before = result.read_bytes()
+        source_secondary = PdfReader(result).pages[0].extract_text()
+        self.assertRegex(source_secondary, r"姓名： +陸星芃")
+        self.assertRegex(source_secondary, r"承辦人員 +黃暮渚")
+        session = self.session(result)
+        self.assertFalse(session.blockers)
+        self.assertCountEqual([item.text for item in session.findings], ["許霧芒", "許霧芒", "岑霂央", "陸星芃"])
+        for index, item in enumerate(session.findings):
+            if item.text == "岑霂央":
+                session.decide(index, "remove", "P001")
+            elif item.text == "陸星芃" or item.rects[0][1] < 80:
+                session.decide(index, "remove")
+            else:
+                session.decide(index, "keep", reason="虛構保留理由")
+        session.page_reviewed.add(0)
+        with self.assertRaisesRegex(ReviewError, "仍可擷取"):
+            session.inspect_output(before)
+        data, report = session.build()
+        report["final_pages_reviewed"] = True
+        pdf, companion = save_reviewed(data, report, self.root / "reviewed-names.pdf", result)
+        with fitz.open(pdf) as doc:
+            primary = doc[0].get_text()
+        secondary = PdfReader(pdf).pages[0].extract_text()
+        for extracted in (primary, secondary):
+            self.assertEqual(extracted.count("許霧芒"), 1)
+            self.assertNotIn("岑霂央", extracted)
+            self.assertNotIn("陸星芃", extracted)
+            for term in ("案主姓名", "主責人員", "承辦社工", "P001", "黃暮渚"):
+                self.assertIn(term, extracted)
+        with fitz.open(pdf) as doc:
+            doc[0].insert_text((55, 215), "姓名：徐露槐", fontname="china-t")
+            unexpected = doc.tobytes()
+        with self.assertRaisesRegex(ReviewError, "輸出重新掃描發現未經確認的規則候選"):
+            session.inspect_output(unexpected)
+        report_text = companion.read_text(encoding="utf-8")
+        for term in ("許霧芒", "岑霂央", "陸星芃", "虛構保留理由", str(result)):
+            self.assertNotIn(term, report_text)
+        self.assertEqual(result.read_bytes(), before)
 
     def test_repeated_chinese_manual_name_reviewed_per_occurrence(self):
         result = self.root / "repeated.pdf"
@@ -143,6 +273,50 @@ class EngineTests(unittest.TestCase):
         for term in ("Alias Example", "PRIVATE_", str(self.source)):
             self.assertNotIn(term, report_text)
 
+    def test_saved_report_flags_inherited_source_metadata(self):
+        source = Path(__file__).resolve().parents[1] / "samples" / "synthetic_test.pdf"
+        session = self.session(source)
+        for index in range(len(session.findings)):
+            session.decide(index, "keep", reason="虛構測試")
+        session.page_reviewed.update(range(len(session.doc)))
+        data, report = session.build()
+        report["final_pages_reviewed"] = True
+        pdf, companion = save_reviewed(data, report, self.root / "reviewed.pdf", source)
+
+        report_text = companion.read_text(encoding="utf-8")
+        self.assertIs(json.loads(report_text)["cleanup"]["metadata_present_in_source"], True)
+        with source.open("rb") as stream:
+            source_metadata = PdfReader(stream).metadata
+        for value in (source_metadata.author, source_metadata.title, str(source)):
+            self.assertNotIn(json.dumps(value, ensure_ascii=False)[1:-1], report_text)
+        with pdf.open("rb") as stream:
+            reader = PdfReader(stream)
+            self.assertNotIn("/Info", reader.trailer)
+            self.assertNotIn("/Metadata", reader.root_object)
+
+    def test_report_leaves_metadata_free_source_unflagged(self):
+        for name, info in (
+            ("absent", None),
+            ("non-dictionary", "(standalone string)"),
+            ("null-title", "<< /Title null >>"),
+            ("indirect-null-title", "<< /Title {xref} 0 R >>"),
+        ):
+            with self.subTest(name=name):
+                source = self.root / (name + ".pdf")
+                with fitz.open() as doc:
+                    doc.new_page().insert_text((50, 80), "Synthetic service content")
+                    if name == "indirect-null-title":
+                        null_xref = doc.get_new_xref()
+                        doc.update_object(null_xref, "null")
+                        info = info.format(xref=null_xref)
+                    if info is not None:
+                        doc.xref_set_key(-1, "Info", info)
+                    doc.save(source)
+                session = self.session(source)
+                session.page_reviewed.add(0)
+                _, report = session.build()
+                self.assertIs(report["cleanup"]["metadata_present_in_source"], False)
+
     def test_final_review_no_overwrite_and_digest_gate(self):
         session = self.reviewed()
         data, report = session.build()
@@ -181,6 +355,115 @@ class EngineTests(unittest.TestCase):
     def test_keep_requires_reason(self):
         with self.assertRaisesRegex(ReviewError, "理由"):
             self.session().decide(0, "keep")
+
+    def test_batch_keep_and_reset_replace_mixed_decisions_across_pages(self):
+        session = self.batch_session()
+        session.decide(0, "remove", "P001")
+        session.decide(1, "keep", reason="原有合成保留理由")
+        session.page_reviewed.update((0, 1, 2))
+
+        self.assertEqual(session.decide_many([1, 0, 1], "keep", reason="共同合成保留理由"), 2)
+        for finding in session.findings[:2]:
+            self.assertEqual((finding.decision, finding.replacement, finding.reason),
+                             ("keep", "", "共同合成保留理由"))
+        self.assertEqual(session.findings[2].decision, "pending")
+        self.assertEqual(session.page_reviewed, {2})
+
+        session.page_reviewed.update((0, 1, 2))
+        self.assertEqual(session.decide_many([0, 1], "pending"), 2)
+        self.assertTrue(all((item.decision, item.replacement, item.reason) == ("pending", "", "")
+                            for item in session.findings[:2]))
+        self.assertEqual(session.page_reviewed, {2})
+
+    def test_batch_replacement_exports_all_selected_pages_without_changing_source(self):
+        session = self.batch_session()
+        source_hash = hashlib.sha256(session.path.read_bytes()).hexdigest()
+        session.page_reviewed.update((0, 1, 2))
+        self.assertEqual(session.decide_many([2, 0, 1], "remove", "P001"), 3)
+        self.assertEqual(session.page_reviewed, set())
+        self.assertTrue(all((item.decision, item.replacement) == ("remove", "P001")
+                            for item in session.findings))
+        with self.assertRaisesRegex(ReviewError, "逐頁"):
+            session.build()
+
+        session.page_reviewed.update((0, 1, 2))
+        data, report = session.build()
+        pages = PdfReader(io.BytesIO(data)).pages
+        self.assertEqual(len(pages), 3)
+        for page, original in zip(pages, ("Fictional Alpha", "Fictional Beta", "Fictional Gamma")):
+            extracted = page.extract_text()
+            self.assertNotIn(original, extracted)
+            self.assertIn("P001", extracted)
+            self.assertIn("Synthetic service narrative remains.", extracted)
+        self.assertEqual(report["counts"], {"remove": 3})
+        self.assertEqual(hashlib.sha256(session.path.read_bytes()).hexdigest(), source_hash)
+
+    def test_batch_invalid_inputs_leave_decisions_and_page_confirmation_unchanged(self):
+        session = self.batch_session()
+        session.decide(0, "remove", "P001")
+        session.decide(1, "keep", reason="既有合成理由")
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        invalid = (
+            ([0, 1], "unknown", "", ""),
+            ([0, 1], "keep", "", ""),
+            ([0, 1], "keep", "", "短"),
+            ([0, 1], "remove", "X" * 61, ""),
+            ([0, 1], "remove", "P\x00Q", ""),
+            ([0, 3], "remove", "", ""),
+            ([0, -1], "remove", "", ""),
+            ([0, True], "remove", "", ""),
+            ([0, "1"], "remove", "", ""),
+            (None, "remove", "", ""),
+            (5, "remove", "", ""),
+        )
+        for indices, decision, replacement, reason in invalid:
+            with self.subTest(indices=indices, decision=decision, replacement=replacement, reason=reason):
+                with self.assertRaises(ReviewError):
+                    session.decide_many(indices, decision, replacement, reason)
+                self.assertEqual(self.review_snapshot(session), original)
+
+    def test_batch_multiline_replacement_failure_is_atomic(self):
+        session = self.batch_session(wrap_second=True)
+        self.assertEqual(len(session.findings[0].rects), 1)
+        self.assertGreater(len(session.findings[1].rects), 1)
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "跨行"):
+            session.decide_many([0, 1], "remove", "P001")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        self.assertEqual(session.decide_many([0, 1], "remove"), 2)
+        self.assertEqual([item.decision for item in session.findings], ["remove", "remove", "pending"])
+        self.assertEqual(session.page_reviewed, {2})
+
+    def test_batch_overlap_with_selected_or_existing_removal_is_atomic(self):
+        session = self.batch_session()
+        self.assertEqual(session.add_term("Alpha"), 1)
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "重疊"):
+            session.decide_many([0, 3], "remove")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        session.decide(0, "remove")
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "重疊"):
+            session.decide_many([1, 3], "remove")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        self.assertEqual(session.decide_many([0, 3], "keep", reason="合成重疊內容保留"), 2)
+        self.assertEqual(session.page_reviewed, {1, 2})
+        self.assertTrue(all(session.findings[index].decision == "keep" for index in (0, 3)))
+
+    def test_batch_empty_selection_is_noop(self):
+        session = self.batch_session()
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        self.assertEqual(session.decide_many([], "remove"), 0)
+        self.assertEqual(session.decide_many(iter(()), "keep"), 0)
+        self.assertEqual(self.review_snapshot(session), original)
 
     def test_replacement_too_long_for_box(self):
         session = self.reviewed()
