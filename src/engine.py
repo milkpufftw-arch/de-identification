@@ -22,7 +22,7 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NullObject
 from storage import local_path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_FILE_BYTES = 40 * 1024 * 1024
 MAX_PAGES = 40
 MAX_OBJECTS = 15_000
@@ -544,7 +544,20 @@ class Session:
         self._append(Finding(page, captured or "手動框選區域", "手動框選", [list(selected)], "人工", "需人工審核"))
 
     def decide(self, index, decision, replacement="", reason=""):
-        finding = self.findings[index]
+        self.decide_many((index,), decision, replacement, reason)
+
+    def decide_many(self, indices, decision, replacement="", reason=""):
+        """Apply one decision to selected findings only after the whole batch is valid."""
+        try:
+            indices = tuple(indices)
+        except TypeError:
+            raise ReviewError("選取候選無效，請重新選取。") from None
+        if not indices:
+            return 0
+        if any(type(index) is not int or not 0 <= index < len(self.findings) for index in indices):
+            raise ReviewError("選取候選無效，請重新選取。")
+        indices = tuple(dict.fromkeys(indices))
+        selected = set(indices)
         if decision not in ("pending", "keep", "remove"):
             raise ReviewError("無法辨識這項審核決定。")
         if decision == "keep" and len(reason.strip()) < 2:
@@ -553,17 +566,27 @@ class Session:
         if len(replacement) > 60 or any(unicodedata.category(char).startswith("C") for char in replacement):
             raise ReviewError("替換文字上限為 60 個可顯示字元，請使用簡短代碼。")
         if decision == "remove":
-            if len(finding.rects) > 1 and replacement:
-                raise ReviewError("跨行候選可整段移除。替換請以逐行框選處理。")
-            for other in self.findings:
-                if other.id == finding.id or other.page != finding.page or other.decision != "remove":
-                    continue
-                if any(_overlap(a, b) for a in finding.rects for b in other.rects):
-                    raise ReviewError("與另一個已接受的項目重疊。請調整項目，並在重複項目註明由其他範圍處理。")
-        finding.decision = decision
-        finding.replacement = replacement if decision == "remove" else ""
-        finding.reason = reason.strip() if decision == "keep" else ""
-        self.page_reviewed.discard(finding.page)
+            removals = {}
+            for index, finding in enumerate(self.findings):
+                if index in selected or finding.decision == "remove":
+                    removals.setdefault(finding.page, []).append((index, finding))
+            for index in indices:
+                finding = self.findings[index]
+                if len(finding.rects) > 1 and replacement:
+                    raise ReviewError("跨行候選可整段移除。替換請以逐行框選處理。")
+                for other_index, other in removals[finding.page]:
+                    if other_index == index or (other_index in selected and other_index < index):
+                        continue
+                    if any(_overlap(a, b) for a in finding.rects for b in other.rects):
+                        raise ReviewError("與另一個已接受的項目重疊。請調整項目，並在重複項目註明由其他範圍處理。")
+
+        for index in indices:
+            finding = self.findings[index]
+            finding.decision = decision
+            finding.replacement = replacement if decision == "remove" else ""
+            finding.reason = reason.strip() if decision == "keep" else ""
+        self.page_reviewed.difference_update(self.findings[index].page for index in indices)
+        return len(indices)
 
     def ready(self):
         if self.blockers:

@@ -51,6 +51,33 @@ class EngineTests(unittest.TestCase):
         session.page_reviewed.update(range(len(session.doc)))
         return session
 
+    def batch_session(self, *, wrap_second=False):
+        source = self.root / "synthetic-batch.pdf"
+        names = ("Fictional Alpha", "Fictional Beta", "Fictional Gamma")
+        with fitz.open() as document:
+            for index, name in enumerate(names):
+                page = document.new_page()
+                if wrap_second and index == 1:
+                    page.insert_text((55, 65), "Fictional")
+                    page.insert_text((55, 90), "Beta")
+                else:
+                    page.insert_text((55, 65), name)
+                page.insert_text((55, 120), "Synthetic service narrative remains.")
+            document.save(source)
+        session = self.session(source)
+        for name in names:
+            self.assertEqual(session.add_term(name), 1)
+        self.assertEqual(len(session.findings), 3)
+        self.assertEqual([item.page for item in session.findings], [0, 1, 2])
+        return session
+
+    @staticmethod
+    def review_snapshot(session):
+        return (
+            [(item.decision, item.replacement, item.reason) for item in session.findings],
+            set(session.page_reviewed),
+        )
+
     def variant(self, name, change, **save_options):
         result = self.root / (name + ".pdf")
         with fitz.open(self.source) as doc:
@@ -328,6 +355,115 @@ class EngineTests(unittest.TestCase):
     def test_keep_requires_reason(self):
         with self.assertRaisesRegex(ReviewError, "理由"):
             self.session().decide(0, "keep")
+
+    def test_batch_keep_and_reset_replace_mixed_decisions_across_pages(self):
+        session = self.batch_session()
+        session.decide(0, "remove", "P001")
+        session.decide(1, "keep", reason="原有合成保留理由")
+        session.page_reviewed.update((0, 1, 2))
+
+        self.assertEqual(session.decide_many([1, 0, 1], "keep", reason="共同合成保留理由"), 2)
+        for finding in session.findings[:2]:
+            self.assertEqual((finding.decision, finding.replacement, finding.reason),
+                             ("keep", "", "共同合成保留理由"))
+        self.assertEqual(session.findings[2].decision, "pending")
+        self.assertEqual(session.page_reviewed, {2})
+
+        session.page_reviewed.update((0, 1, 2))
+        self.assertEqual(session.decide_many([0, 1], "pending"), 2)
+        self.assertTrue(all((item.decision, item.replacement, item.reason) == ("pending", "", "")
+                            for item in session.findings[:2]))
+        self.assertEqual(session.page_reviewed, {2})
+
+    def test_batch_replacement_exports_all_selected_pages_without_changing_source(self):
+        session = self.batch_session()
+        source_hash = hashlib.sha256(session.path.read_bytes()).hexdigest()
+        session.page_reviewed.update((0, 1, 2))
+        self.assertEqual(session.decide_many([2, 0, 1], "remove", "P001"), 3)
+        self.assertEqual(session.page_reviewed, set())
+        self.assertTrue(all((item.decision, item.replacement) == ("remove", "P001")
+                            for item in session.findings))
+        with self.assertRaisesRegex(ReviewError, "逐頁"):
+            session.build()
+
+        session.page_reviewed.update((0, 1, 2))
+        data, report = session.build()
+        pages = PdfReader(io.BytesIO(data)).pages
+        self.assertEqual(len(pages), 3)
+        for page, original in zip(pages, ("Fictional Alpha", "Fictional Beta", "Fictional Gamma")):
+            extracted = page.extract_text()
+            self.assertNotIn(original, extracted)
+            self.assertIn("P001", extracted)
+            self.assertIn("Synthetic service narrative remains.", extracted)
+        self.assertEqual(report["counts"], {"remove": 3})
+        self.assertEqual(hashlib.sha256(session.path.read_bytes()).hexdigest(), source_hash)
+
+    def test_batch_invalid_inputs_leave_decisions_and_page_confirmation_unchanged(self):
+        session = self.batch_session()
+        session.decide(0, "remove", "P001")
+        session.decide(1, "keep", reason="既有合成理由")
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        invalid = (
+            ([0, 1], "unknown", "", ""),
+            ([0, 1], "keep", "", ""),
+            ([0, 1], "keep", "", "短"),
+            ([0, 1], "remove", "X" * 61, ""),
+            ([0, 1], "remove", "P\x00Q", ""),
+            ([0, 3], "remove", "", ""),
+            ([0, -1], "remove", "", ""),
+            ([0, True], "remove", "", ""),
+            ([0, "1"], "remove", "", ""),
+            (None, "remove", "", ""),
+            (5, "remove", "", ""),
+        )
+        for indices, decision, replacement, reason in invalid:
+            with self.subTest(indices=indices, decision=decision, replacement=replacement, reason=reason):
+                with self.assertRaises(ReviewError):
+                    session.decide_many(indices, decision, replacement, reason)
+                self.assertEqual(self.review_snapshot(session), original)
+
+    def test_batch_multiline_replacement_failure_is_atomic(self):
+        session = self.batch_session(wrap_second=True)
+        self.assertEqual(len(session.findings[0].rects), 1)
+        self.assertGreater(len(session.findings[1].rects), 1)
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "跨行"):
+            session.decide_many([0, 1], "remove", "P001")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        self.assertEqual(session.decide_many([0, 1], "remove"), 2)
+        self.assertEqual([item.decision for item in session.findings], ["remove", "remove", "pending"])
+        self.assertEqual(session.page_reviewed, {2})
+
+    def test_batch_overlap_with_selected_or_existing_removal_is_atomic(self):
+        session = self.batch_session()
+        self.assertEqual(session.add_term("Alpha"), 1)
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "重疊"):
+            session.decide_many([0, 3], "remove")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        session.decide(0, "remove")
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        with self.assertRaisesRegex(ReviewError, "重疊"):
+            session.decide_many([1, 3], "remove")
+        self.assertEqual(self.review_snapshot(session), original)
+
+        self.assertEqual(session.decide_many([0, 3], "keep", reason="合成重疊內容保留"), 2)
+        self.assertEqual(session.page_reviewed, {1, 2})
+        self.assertTrue(all(session.findings[index].decision == "keep" for index in (0, 3)))
+
+    def test_batch_empty_selection_is_noop(self):
+        session = self.batch_session()
+        session.page_reviewed.update((0, 1, 2))
+        original = self.review_snapshot(session)
+        self.assertEqual(session.decide_many([], "remove"), 0)
+        self.assertEqual(session.decide_many(iter(()), "keep"), 0)
+        self.assertEqual(self.review_snapshot(session), original)
 
     def test_replacement_too_long_for_box(self):
         session = self.reviewed()
