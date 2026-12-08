@@ -22,9 +22,10 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NullObject
 from storage import local_path
 
-VERSION = "1.1.0"
-MAX_FILE_BYTES = 40 * 1024 * 1024
-MAX_PAGES = 40
+VERSION = "1.1.1"
+MAX_FILE_MIB = 80
+MAX_FILE_BYTES = MAX_FILE_MIB * 1024 * 1024
+MAX_PAGES = 120
 MAX_OBJECTS = 15_000
 MAX_PAGE_POINTS = 1500
 MAX_PAGE_CHARACTERS = 15_000
@@ -90,13 +91,13 @@ def _read_pdf(path):
     path = _local_path(path)
     try:
         if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
-            raise ReviewError("請選擇可讀取且不超過 40 MiB 的 PDF。")
+            raise ReviewError(f"請選擇可讀取且不超過 {MAX_FILE_MIB} MiB 的 PDF。")
         with path.open("rb") as stream:
             data = stream.read(MAX_FILE_BYTES + 1)
     except OSError:
         raise ReviewError("無法讀取 PDF。請檢查本機檔案權限。") from None
     if len(data) > MAX_FILE_BYTES:
-        raise ReviewError("文件不得超過 40 MiB。")
+        raise ReviewError(f"文件不得超過 {MAX_FILE_MIB} MiB。")
     if not data.startswith(b"%PDF-"):
         raise ReviewError("檔案內容不是支援的 PDF。")
     return data
@@ -372,8 +373,10 @@ class Session:
             raise ReviewError("PDF 損毀或需修復，無法進行安全審核。")
         if self.doc.needs_pass or self.doc.is_encrypted:
             raise ReviewError("不支援加密 PDF，請使用未加密的合成測試文件。")
-        if not 1 <= len(self.doc) <= MAX_PAGES or self.doc.xref_length() > MAX_OBJECTS:
-            raise ReviewError("PDF 頁數或物件數超過上限。")
+        if not 1 <= len(self.doc) <= MAX_PAGES:
+            raise ReviewError(f"PDF 頁數須介於 1 至 {MAX_PAGES} 頁。")
+        if self.doc.xref_length() > MAX_OBJECTS:
+            raise ReviewError("PDF 物件數超過處理上限。")
         _check_time(limit)
         reader = PdfReader(io.BytesIO(source), root_object_recovery_limit=MAX_OBJECTS)
         if reader.is_encrypted:
@@ -617,7 +620,7 @@ class Session:
                 data = result.tobytes(garbage=4, deflate=True, clean=True, no_new_id=True)
             _check_time(limit)
             if len(data) > MAX_FILE_BYTES:
-                raise ReviewError("輸出文件大小超過處理上限。")
+                raise ReviewError(f"輸出 PDF 不得超過 {MAX_FILE_MIB} MiB。")
             return data, self.inspect_output(data, limit)
         except ReviewError:
             raise
