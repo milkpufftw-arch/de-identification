@@ -597,6 +597,174 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ReviewError):
             session.build()
 
+    def test_image_export_flattens_transparency_and_discards_hidden_text(self):
+        def add_image_and_hidden_text(doc):
+            page = doc[0]
+            page.insert_text((50, 240), "SECRET_INVISIBLE_TEXT", render_mode=3)
+            bounds = fitz.IRect(0, 0, 16, 16)
+            pixels = fitz.Pixmap(fitz.csRGB, bounds, False)
+            pixels.clear_with(0)
+            mask = fitz.Pixmap(fitz.csGRAY, bounds, False)
+            mask.clear_with(128)
+            page.insert_image(
+                fitz.Rect(10, 10, 40, 40),
+                stream=pixels.tobytes("png"),
+                mask=mask.tobytes("png"),
+            )
+
+        source = self.variant("transparent-and-hidden", add_image_and_hidden_text)
+        original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        session = self.session(source)
+        self.assertTrue(any("透明遮罩" in reason for reason in session.blockers))
+        self.assertTrue(any("隱藏文字" in reason for reason in session.blockers))
+        self.assertFalse(session.image_blockers)
+        for index, item in enumerate(session.findings):
+            decision = "keep" if item.kind == "圖片待審" else "remove"
+            session.decide(index, decision, reason="其餘影像已檢查")
+        session.add_region(0, [12.25, 12.25, 23.2, 24.3])
+        session.decide(len(session.findings) - 1, "remove")
+        session.page_reviewed.add(0)
+        with self.assertRaisesRegex(ReviewError, "透明遮罩"):
+            session.build()
+
+        data, report = session.build(image_mode=True)
+        self.assertEqual(report["export_mode"], "image")
+        self.assertEqual(report["render_dpi"], 144)
+        self.assertFalse(report["final_pages_reviewed"])
+        with fitz.open(stream=data, filetype="pdf") as output:
+            page = output[0]
+            self.assertEqual(page.rect, session.doc[0].rect)
+            self.assertFalse(page.get_text())
+            self.assertFalse(page.get_links())
+            self.assertFalse(page.first_annot)
+            self.assertEqual(output.embfile_count(), 0)
+            images = page.get_images()
+            self.assertEqual(len(images), 1)
+            self.assertEqual(images[0][1], 0)
+            pixels = fitz.Pixmap(output, images[0][0])
+            self.assertFalse(pixels.alpha)
+            for x, y in ((23, 23), (26, 26), (47, 49)):
+                self.assertEqual(pixels.pixel(x, y), (255, 255, 255))
+            outside = session.doc[0].get_pixmap(dpi=144, alpha=False, annots=False).pixel(72, 72)
+            self.assertEqual(pixels.pixel(72, 72), outside)
+            self.assertNotEqual(outside, (255, 255, 255))
+
+        other = PdfReader(io.BytesIO(data))
+        self.assertFalse(other.pages[0].extract_text())
+        self.assertFalse(other.attachments)
+        self.assertNotIn("/Info", other.trailer)
+        for original_string in (b"SECRET_INVISIBLE_TEXT", b"PRIVATE_ANNOTATION", b"PRIVATE_ATTACHMENT", b"PRIVATE_XML"):
+            self.assertNotIn(original_string, data)
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), original_hash)
+
+    def test_image_export_scanned_page_reaches_review_and_save(self):
+        source = self.root / "scanned.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=120, height=80)
+            image = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 16, 8), False)
+            image.clear_with(61)
+            page.insert_image(page.rect, pixmap=image)
+            doc.save(source)
+        session = self.session(source)
+        self.assertTrue(any("掃描頁" in reason for reason in session.blockers))
+        self.assertFalse(session.image_blockers)
+        with self.assertRaisesRegex(ReviewError, "尚未決定"):
+            session.build(image_mode=True)
+        session.decide(0, "keep", reason="掃描頁已檢視")
+        with self.assertRaisesRegex(ReviewError, "逐頁"):
+            session.build(image_mode=True)
+        session.page_reviewed.add(0)
+        data, report = session.build(image_mode=True)
+        output = self.root / "scanned-reviewed.pdf"
+        with self.assertRaisesRegex(ReviewError, "最終頁面"):
+            save_reviewed(data, report, output, source)
+        report["final_pages_reviewed"] = True
+        save_reviewed(data, report, output, source)
+        self.assertEqual(output.read_bytes(), data)
+
+    def test_image_export_masks_italic_and_accented_ink_outside_extracted_bbox(self):
+        def rows(pixmap, top, bottom):
+            return bytes(pixmap.samples_mv[top * pixmap.stride : bottom * pixmap.stride])
+
+        for term in ("Accent", "ÁÉÖÜ"):
+            with self.subTest(term=term):
+                source = self.root / f"ink-{term}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=500, height=270)
+                    page.insert_text((50, 155), term, fontsize=85, fontname="tiit")
+                    page.insert_text((60, 230), "Separate synthetic line.", fontsize=15)
+                    doc.save(source)
+                session = self.session(source)
+                self.assertEqual(session.add_term(term), 1)
+                box = fitz.Rect(session.findings[0].rects[0]) * fitz.Matrix(2, 2)
+                original = session.doc[0].get_pixmap(dpi=144, annots=False, alpha=False)
+                unpadded = fitz.IRect(box.x0 - 2, box.y0 - 2, box.x1 + 2, box.y1 + 2)
+                self.assertTrue(original.set_rect(unpadded, (255, 255, 255)))
+                target_rows = rows(original, 0, 390)
+                self.assertNotEqual(target_rows, b"\xff" * len(target_rows))
+
+                session.decide(0, "remove")
+                session.page_reviewed.add(0)
+                data, _ = session.build(image_mode=True)
+                with fitz.open(stream=data, filetype="pdf") as output:
+                    pixel_map = fitz.Pixmap(output, output[0].get_images()[0][0])
+                    self.assertEqual(rows(pixel_map, 0, 390), b"\xff" * len(target_rows))
+                    self.assertEqual(rows(pixel_map, 400, 540), rows(original, 400, 540))
+
+    def test_image_export_rejects_replacements_and_source_changes(self):
+        session = self.reviewed()
+        session.decide(0, "remove", replacement="P001")
+        session.page_reviewed.add(0)
+        with self.assertRaisesRegex(ReviewError, "只支援移除"):
+            session.build(image_mode=True)
+        session.build()
+        session.decide(0, "remove")
+        session.page_reviewed.add(0)
+        self.source.write_bytes(self.source.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ReviewError, "已變更"):
+            session.build(image_mode=True)
+
+    def test_image_export_keeps_unsafe_structure_blockers(self):
+        for name, change in (
+            ("rotation", lambda doc: doc[0].set_rotation(90)),
+            ("crop", lambda doc: doc[0].set_cropbox(fitz.Rect(10, 10, 580, 800))),
+            ("layer", lambda doc: doc.add_ocg("synthetic image export layer")),
+            ("signature", lambda doc: doc.xref_set_key(doc.pdf_catalog(), "Perms", "<< /DocMDP null >>")),
+            ("interactive", lambda doc: doc.xref_set_key(doc.pdf_catalog(), "OpenAction", "<< /S /Named /N /NextPage >>")),
+        ):
+            with self.subTest(kind=name):
+                session = self.session(self.variant(name, change))
+                self.assertTrue(session.image_blockers)
+                with self.assertRaisesRegex(ReviewError, "此文件無法匯出"):
+                    session.build(image_mode=True)
+
+    def test_image_export_fails_closed_when_pixels_are_not_removed(self):
+        session = self.reviewed()
+        with patch.object(fitz.Pixmap, "set_rect", return_value=True):
+            with self.assertRaisesRegex(ReviewError, "未完整遮蔽"):
+                session.build(image_mode=True)
+
+    def test_image_export_applies_raster_budget_before_render(self):
+        session = self.reviewed()
+        with patch("engine.MAX_IMAGE_EXPORT_PIXELS", 10), patch.object(fitz.Page, "get_pixmap") as render:
+            with self.assertRaisesRegex(ReviewError, "總像素超過上限"):
+                session.build(image_mode=True)
+        render.assert_not_called()
+
+    def test_image_export_verifies_large_rgb_images_without_extracting_their_stream_as_text(self):
+        source = self.root / "large-page.pdf"
+        with fitz.open() as doc:
+            no_text = doc.new_page(width=1100, height=1100)
+            no_text.draw_rect(fitz.Rect(10, 10, 100, 100), fill=(0, 0.5, 1))
+            doc.save(source)
+        session = self.session(source)
+        session.page_reviewed.add(0)
+        data, _ = session.build(image_mode=True)
+        with fitz.open(stream=data, filetype="pdf") as output:
+            image = output[0].get_images()[0]
+            self.assertEqual(image[2:4], (2200, 2200))
+            self.assertGreater(image[2] * image[3] * 3, 12 * 1024 * 1024)
+
     def test_invalid_header_blocks(self):
         invalid = self.root / "invalid.pdf"
         invalid.write_bytes(b"not a PDF")

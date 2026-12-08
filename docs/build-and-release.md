@@ -24,10 +24,10 @@ Remove-Item Env:QT_QPA_PLATFORM
 .\scripts\build-windows.ps1
 ```
 
-預設建置輸出到 `artifacts/`，產生 `SocialWorkPrivacyTool-Windows-x64-v1.0-test.zip`、`SocialWorkPrivacyTool-Source-v1.0.zip` 與 `SHA256SUMS.txt`。如已有輸出目錄，使用 `-OutputDirectory` 指定新目錄。用建置產出的 ZIP 可重跑解壓及合成 PDF 啟動測試。
+預設建置輸出到 `artifacts/`。以 v1.2.0 為例，產生 `SocialWorkPrivacyTool-Windows-x64-v1.2.0-test.zip`、`SocialWorkPrivacyTool-Source-v1.2.0.zip` 與 `SHA256SUMS.txt`。如已有輸出目錄，使用 `-OutputDirectory` 指定新目錄。用建置產出的 ZIP 可重跑解壓啟動與合成 PDF 的圖片型匯出測試。
 
 ```powershell
-.\scripts\smoke-windows.ps1 -Zip .\artifacts\SocialWorkPrivacyTool-Windows-x64-v1.0-test.zip
+.\scripts\smoke-windows.ps1 -Zip .\artifacts\SocialWorkPrivacyTool-Windows-x64-v1.2.0-test.zip
 ```
 
 在有管理員權限的測試機可加上 `-Isolated`，暫時對受測 EXE 套用防火牆阻擋規則。完整驗收還須做 [Windows 實機驗收表](windows-acceptance.md) 的標準帳戶、切斷網路、網路監測及人工輸出驗證。
