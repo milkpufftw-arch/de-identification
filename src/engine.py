@@ -22,7 +22,7 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NullObject
 from storage import local_path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 MAX_FILE_MIB = 80
 MAX_FILE_BYTES = MAX_FILE_MIB * 1024 * 1024
 MAX_PAGES = 120
@@ -35,6 +35,8 @@ MAX_DOCUMENT_IMAGE_PIXELS = 40_000_000
 MAX_FINDINGS = 2000
 MAX_PHASE_SECONDS = 20
 MAX_DECODED_STREAM_BYTES = 12 * 1024 * 1024
+IMAGE_EXPORT_DPI = 144
+MAX_IMAGE_EXPORT_PIXELS = 260_000_000
 PARSER_LIMITS = Configuration(
     maximum_declared_stream_length=MAX_FILE_BYTES,
     array_based_stream_maximum_output_length=MAX_DECODED_STREAM_BYTES,
@@ -329,6 +331,70 @@ def _unusual_image(doc, xref):
     )
 
 
+@dataclass(frozen=True)
+class _ImagePage:
+    width: int
+    height: int
+    pixel_hash: str
+    masks: tuple[fitz.IRect, ...]
+
+
+def _mask_pixels(pixmap, matrix, findings):
+    masks = []
+    for item in findings:
+        for coords in item.rects:
+            box = fitz.Rect(coords)
+            if box.is_empty or not all(math.isfinite(value) for value in box):
+                raise ReviewError("有移除範圍無法可靠定位到影像。請重新框選後再預覽。")
+            box *= matrix
+            # Extracted text boxes reflect glyph metrics, so italic and accented
+            # text can paint outside them. Give text hits more room on each edge.
+            # A manual region or image already marks the visual boundary.
+            pad = math.ceil(box.height / 4) + 1 if item.occurrence is not None else 1
+            mask = fitz.IRect(
+                math.floor(box.x0) - pad, math.floor(box.y0) - pad,
+                math.ceil(box.x1) + pad, math.ceil(box.y1) + pad,
+            ) & pixmap.irect
+            if mask.is_empty or not pixmap.set_rect(mask, (255, 255, 255)):
+                raise ReviewError("有移除範圍無法可靠定位到影像。請重新框選後再預覽。")
+            masks.append(mask)
+    return tuple(masks)
+
+
+def _write_image_page(doc, width, height, pixmap):
+    # Construct one compressed RGB image stream directly from the edited pixels.
+    # No source dictionary, compressed image payload, or page object is imported.
+    page = doc.new_page(width=width, height=height)
+    image = doc.get_new_xref()
+    doc.update_object(
+        image,
+        f"<< /Type /XObject /Subtype /Image /Width {pixmap.width} /Height {pixmap.height}"
+        " /BitsPerComponent 8 /ColorSpace /DeviceRGB >>",
+    )
+    doc.update_stream(image, pixmap.samples, compress=True)
+    contents = doc.get_new_xref()
+    doc.update_object(contents, "<< >>")
+    doc.update_stream(contents, f"q {width:.6f} 0 0 {height:.6f} 0 0 cm /PageImage Do Q\n".encode("ascii"))
+    doc.xref_set_key(page.xref, "Resources", f"<< /XObject << /PageImage {image} 0 R >> >>")
+    doc.xref_set_key(page.xref, "Contents", f"{contents} 0 R")
+    return int(doc.xref_get_key(image, "Length")[1])
+
+
+def _verify_image_pixels(pixmap, expected):
+    if (
+        pixmap.alpha or pixmap.n != 3 or pixmap.width != expected.width or pixmap.height != expected.height
+        or digest(pixmap.samples_mv) != expected.pixel_hash
+    ):
+        raise ReviewError("輸出頁面像素與已遮蔽的影像不同，已停止匯出。")
+    samples = pixmap.samples_mv
+    for mask in expected.masks:
+        white = b"\xff" * (3 * mask.width)
+        for y in range(mask.y0, mask.y1):
+            offset = y * pixmap.stride + 3 * mask.x0
+            if samples[offset : offset + len(white)] != white:
+                raise ReviewError("輸出影像未完整遮蔽選取範圍，已停止匯出。")
+
+
 _unsupported_catalog = {"/AcroForm", "/Perms", "/Collection", "/OCProperties", "/OpenAction", "/AA"}
 _unsupported_object = {"ActualText", "Alt", "PieceInfo", "RichMediaContent", "XFA", "ByteRange", "OC"}
 _unsafe_output_keys = {
@@ -348,6 +414,7 @@ class Session:
         self.findings = []
         self.texts = []
         self.blockers = []
+        self.image_blockers = []
         self.page_reviewed = set()
         self.annotation_count = 0
         self.link_count = 0
@@ -385,13 +452,13 @@ class Session:
             raise ReviewError("兩種 PDF 解析器讀到的頁數不同。")
         root = reader.root_object
         if _unsupported_catalog.intersection(root) or self.doc.get_ocgs():
-            self.blockers.append("含表單、簽章、圖層、文件集或開啟動作，無法匯出。")
+            self._block_both_exports("含表單、簽章、圖層、文件集或開啟動作，無法匯出。")
 
         images = {}
         for xref, keys in _objects(self.doc):
             _check_time(limit)
             if _unsupported_object.intersection(keys):
-                self.blockers.append("含不支援的替代文字、簽章、圖層或互動結構。")
+                self._block_both_exports("含不支援的替代文字、簽章、圖層或互動結構。")
             if self.doc.xref_is_image(xref):
                 width = int(self.doc.xref_get_key(xref, "Width")[1])
                 height = int(self.doc.xref_get_key(xref, "Height")[1])
@@ -404,6 +471,7 @@ class Session:
             raise ReviewError("文件圖片總像素超過處理上限。")
 
         self.blockers = list(dict.fromkeys(self.blockers))
+        self.image_blockers = list(dict.fromkeys(self.image_blockers))
         self.metadata_present = bool(
             any(value for key, value in self.doc.metadata.items() if key not in {"format", "encryption"})
             or self.doc.get_xml_metadata()
@@ -427,6 +495,10 @@ class Session:
                 raise ReviewError("文件可抽取文字總量超過處理上限。")
         _check_time(limit)
 
+    def _block_both_exports(self, message):
+        self.blockers.append(message)
+        self.image_blockers.append(message)
+
     def _inspect_page(self, index, page, other_page):
         if (
             not all(math.isfinite(value) for value in page.rect)
@@ -435,9 +507,9 @@ class Session:
         ):
             raise ReviewError("頁面尺寸超過處理上限。")
         if page.rotation or page.cropbox != page.mediabox:
-            self.blockers.append(f"第 {index + 1} 頁有旋轉或裁切，無法匯出。")
+            self._block_both_exports(f"第 {index + 1} 頁有旋轉或裁切，無法匯出。")
         if any(key in other_page for key in ("/AA", "/OC", "/PresSteps", "/B", "/VP")) or page.first_widget:
-            self.blockers.append(f"第 {index + 1} 頁含互動、圖層或表單，無法匯出。")
+            self._block_both_exports(f"第 {index + 1} 頁含互動、圖層或表單，無法匯出。")
         contents = other_page.get_contents()
         if contents is not None and len(contents.get_data()) > MAX_DECODED_STREAM_BYTES:
             raise ReviewError("單頁 PDF 繪製資料超過解壓縮限制。")
@@ -474,7 +546,7 @@ class Session:
         self.link_count += len(page.get_links())
         for image in page.get_image_info(xrefs=True):
             if not image["xref"] or image["width"] * image["height"] > MAX_IMAGE_PIXELS:
-                self.blockers.append(f"第 {index + 1} 頁有不支援的內嵌圖片，無法匯出。")
+                self._block_both_exports(f"第 {index + 1} 頁有不支援的內嵌圖片，無法匯出。")
                 continue
             rect = fitz.Rect(image["bbox"]) & page.rect
             if not rect.is_empty:
@@ -591,21 +663,26 @@ class Session:
         self.page_reviewed.difference_update(self.findings[index].page for index in indices)
         return len(indices)
 
-    def ready(self):
-        if self.blockers:
-            raise ReviewError("此文件無法匯出。\n" + "\n".join(dict.fromkeys(self.blockers)))
+    def ready(self, image_mode=False):
+        blockers = self.image_blockers if image_mode else self.blockers
+        if blockers:
+            raise ReviewError("此文件無法匯出。\n" + "\n".join(dict.fromkeys(blockers)))
         pending = sum(item.decision == "pending" for item in self.findings)
         if pending:
             raise ReviewError(f"還有 {pending} 項尚未決定。")
+        if image_mode and any(item.decision == "remove" and item.replacement for item in self.findings):
+            raise ReviewError("純影像匯出目前只支援移除。請將已接受項目的替換文字清空，再重新複核相應頁面。")
         if self.page_reviewed != set(range(len(self.doc))):
             raise ReviewError("請逐頁查看全文，並勾選每頁已複核。")
         if digest(_read_pdf(self.path)) != self.original_hash:
             raise ReviewError("原始文件在審核期間已變更，請重新匯入。")
 
-    def build(self):
-        self.ready()
+    def build(self, image_mode=False):
+        self.ready(image_mode=image_mode)
         limit = _deadline()
         try:
+            if image_mode:
+                return self._build_image_pdf(limit)
             with fitz.open() as result:
                 # Use a fresh page tree and exclude all original annotations, links and widgets.
                 result.insert_pdf(self.doc, links=False, annots=False, widgets=False)
@@ -628,6 +705,96 @@ class Session:
             raise ReviewError("PDF 無法完成清理或重新檢查，已停止匯出。") from None
         finally:
             fitz.TOOLS.mupdf_warnings(reset=True)
+
+    def _build_image_pdf(self, limit):
+        scale = IMAGE_EXPORT_DPI / 72
+        matrix = fitz.Matrix(scale, scale)
+        expected = []
+        total_pixels = 0
+        compressed_size = 0
+        with fitz.open() as result:
+            for index, source in enumerate(self.doc):
+                _check_time(limit)
+                bounds = (source.rect * matrix).irect
+                page_pixels = bounds.width * bounds.height
+                if not 0 < page_pixels <= MAX_IMAGE_PIXELS:
+                    raise ReviewError("單頁轉成影像後超過像素上限。")
+                total_pixels += page_pixels
+                if total_pixels > MAX_IMAGE_EXPORT_PIXELS:
+                    raise ReviewError("純影像輸出的總像素超過上限。請分成較少頁的 PDF。")
+                fitz.TOOLS.mupdf_warnings(reset=True)
+                pixmap = source.get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False, annots=False)
+                if fitz.TOOLS.mupdf_warnings(reset=True) or pixmap.irect != bounds or pixmap.alpha or pixmap.n != 3:
+                    raise ReviewError("原始頁面無法可靠轉成影像，已停止匯出。")
+                removals = (item for item in self.findings if item.page == index and item.decision == "remove")
+                masks = _mask_pixels(pixmap, matrix, removals)
+                expected.append(_ImagePage(pixmap.width, pixmap.height, digest(pixmap.samples_mv), masks))
+                compressed_size += _write_image_page(result, source.rect.width, source.rect.height, pixmap)
+                if compressed_size > MAX_FILE_BYTES:
+                    raise ReviewError(f"輸出 PDF 不得超過 {MAX_FILE_MIB} MiB。")
+            result.xref_set_key(result.pdf_catalog(), "Info", "null")
+            data = result.tobytes(garbage=3, deflate=True, no_new_id=True)
+        _check_time(limit)
+        if len(data) > MAX_FILE_BYTES:
+            raise ReviewError(f"輸出 PDF 不得超過 {MAX_FILE_MIB} MiB。")
+        self._inspect_image_output(data, expected, limit)
+        report = self._export_report(data)
+        report.update(export_mode="image", render_dpi=IMAGE_EXPORT_DPI)
+        report["limitations"].append("純影像 PDF 無文字層，不能搜尋或選取文字。影像中可見內容須逐頁檢查。")
+        return data, report
+
+    def _inspect_image_output(self, data, expected, limit):
+        message = "純影像 PDF 仍有非預期結構，已停止匯出。"
+        with fitz.open(stream=data, filetype="pdf") as doc, apply_configuration(PARSER_LIMITS):
+            reader = PdfReader(io.BytesIO(data), strict=True)
+            if (
+                doc.is_repaired or reader.is_encrypted or doc.embfile_count()
+                or len(doc) != len(expected) or len(reader.pages) != len(expected)
+                or doc.xref_length() > MAX_OBJECTS or set(reader.trailer) - {"/Size", "/Root"}
+                or set(reader.root_object) - {"/Type", "/Pages", "/Info"}
+                or not isinstance(reader.root_object.get("/Info", NullObject()), NullObject)
+            ):
+                raise ReviewError(message)
+            for xref, keys in _objects(doc):
+                _check_time(limit)
+                if any(doc.xref_get_key(xref, key)[0] != "null" for key in _unsafe_output_keys.intersection(keys)):
+                    raise ReviewError(message)
+            for index, (page, other_page, verified) in enumerate(zip(doc, reader.pages, expected)):
+                _check_time(limit)
+                if set(other_page) - {"/Type", "/Parent", "/MediaBox", "/Rotate", "/Contents", "/Resources"}:
+                    raise ReviewError(message)
+                source_rect = self.doc[index].rect
+                if page.rotation or not all(
+                    math.isclose(a, b, rel_tol=0, abs_tol=0.001) for a, b in zip(page.rect, source_rect)
+                ):
+                    raise ReviewError(message)
+                resources = other_page["/Resources"].get_object()
+                if set(resources) != {"/XObject"} or set(resources["/XObject"]) != {"/PageImage"}:
+                    raise ReviewError(message)
+                operations = other_page.get_contents().operations
+                if [operator for _, operator in operations] != [b"q", b"cm", b"Do", b"Q"]:
+                    raise ReviewError(message)
+                transform = operations[1][0]
+                if (
+                    operations[0][0] or operations[3][0] or operations[2][0] != ["/PageImage"]
+                    or len(transform) != 6 or not all(
+                        math.isclose(float(a), b, rel_tol=0, abs_tol=0.001)
+                        for a, b in zip(transform, (page.rect.width, 0, 0, page.rect.height, 0, 0))
+                    )
+                ):
+                    raise ReviewError(message)
+                images = page.get_images()
+                if len(images) != 1 or images[0][1:6] != (0, verified.width, verified.height, 8, "DeviceRGB"):
+                    raise ReviewError(message)
+                xref = images[0][0]
+                if set(doc.xref_get_keys(xref)) - {
+                    "Type", "Subtype", "Width", "Height", "ColorSpace", "BitsPerComponent", "Length", "Filter",
+                } or doc.xref_get_key(xref, "Filter")[1] not in ("null", "/FlateDecode"):
+                    raise ReviewError(message)
+                _verify_image_pixels(fitz.Pixmap(doc, xref), verified)
+                if page.get_text() or other_page.extract_text():
+                    raise ReviewError(message)
+        _check_time(limit)
 
     @staticmethod
     def _redact_page(page, accepted):
@@ -720,6 +887,9 @@ class Session:
         _check_time(limit)
         if failures:
             raise ReviewError("\n".join(dict.fromkeys(failures)))
+        return self._export_report(data)
+
+    def _export_report(self, data):
         return {
             "tool_version": VERSION,
             "status": "完成機器檢查，須完成最終逐頁確認及機構審核",

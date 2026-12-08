@@ -2,9 +2,9 @@
 
 - **專案名稱及用途**　社工文件本機去識別化工具，供臺灣社工在本機掃描、複核並另存 PDF。採規則提示與人工決策，試用和驗收限合成資料。
 - **GitHub Repository**　[milkpufftw-arch/de-identification](https://github.com/milkpufftw-arch/de-identification)，預設分支為 `main`。
-- **目前開發版本**　程式內部版本 `1.1.1`，對外名稱為 v1.1.1 Windows x64 候選版。正式 Release 尚未建立。
+- **目前開發版本**　程式內部版本 `1.2.0`，對外名稱為 v1.2.0 Windows x64 候選版。正式 Release 尚未建立。
 - **最近一次更新日期**　2026-12-08（臺灣時間）。
-- **此份交接的基準**　`fix/pdf-import-limits` 從 `main` 的 [f155339ef940a278b68b7d4b8356dc638b9a2832](https://github.com/milkpufftw-arch/de-identification/commit/f155339ef940a278b68b7d4b8356dc638b9a2832) 開出，接續已合併的批次複核及 Windows 修正。接手時重新核對遠端分支及 SHA。
+- **此份交接的基準**　`feat/pdf-image-export` 從 `main` 的 [d65c83502caadc0d335a4c5ba6d260a1ad033816](https://github.com/milkpufftw-arch/de-identification/commit/d65c83502caadc0d335a4c5ba6d260a1ad033816) 開出，接續 [PR #5](https://github.com/milkpufftw-arch/de-identification/pull/5) 合併的 PDF 匯入及輸出上限調整。接手時重新核對遠端分支及 SHA。
 - **v1.1.0 歷史驗證基準**　[feat/batch-candidate-review](https://github.com/milkpufftw-arch/de-identification/tree/feat/batch-candidate-review) 的受測程式為 [a8b481fc124faf640a29ca083682832505a165a1](https://github.com/milkpufftw-arch/de-identification/commit/a8b481fc124faf640a29ca083682832505a165a1)，後續經 [PR #4](https://github.com/milkpufftw-arch/de-identification/pull/4) 合併至 `main`。
 
 ## 專案架構及使用技術
@@ -27,9 +27,16 @@
 - PDF 重建與重新掃描、原檔防覆寫、另存輸出 PDF 和無原文的檢核 JSON，以及可選的本機加密人物代碼庫。
 - GitHub Actions 已產出 v1.1.0 Windows x64 候選 ZIP、對應專案原始碼 ZIP 及 SHA-256，並通過 Windows Server 2022 解壓啟動及 EXE 防火牆封鎖測試。[v1.1.0 候選包建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/runs/47743607751)
 
-## v1.1.1 PDF 容量與頁數上限
+## v1.2.0 圖片型 PDF 匯出
 
-- **本次調整**　PDF 匯入與輸出上限各為 80 MiB，匯入頁數上限為 120 頁。頁面尺寸、文字、圖像像素、PDF 物件數、候選數、處理時間與程序記憶體各有上限，既有文件結構及匯出檢查繼續適用。
+- **本次調整**　從原始 PDF 匯入。僅在一般匯出因符合條件的遮罩、隱藏文字、掃描頁或文字擷取問題受阻時，提供使用者選擇的圖片型 PDF 匯出。
+- **處理方式**　把頁面渲染為 144 DPI 不透明圖片，將框選區域的像素移除後建立新 PDF。沿用原始與輸出畫面對照、逐頁複核及另存流程。原檔保持唯讀，輸出頁面無可選取或搜尋的文字，功能不含 OCR 或代碼替換。
+- **匯出限制**　加密、損毀、互動結構、圖層、頁面幾何異常及資源超限等情況仍會阻擋。PDF 匯入與輸出上限各為 80 MiB，匯入上限為 120 頁。
+- **驗證**　Linux 回歸測試 73 項通過，1 項 Windows 專屬測試跳過。合成樣本已驗證透明圖片與隱藏文字、掃描頁、文字筆畫與框選像素移除、兩階段複核、來源雜湊及結構阻擋。另以合成 A4 文件驗證 120 頁圖片型匯出。Windows 候選包建置結果請核對本分支對應的 Actions，Windows 10／11 實機操作尚待驗收。[Windows 建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/workflows/windows.yml)
+
+## v1.1.1 PDF 容量與頁數上限歷史紀錄
+
+- **v1.1.1 調整**　PDF 匯入與輸出上限各為 80 MiB，匯入頁數上限為 120 頁。頁面尺寸、文字、圖像像素、PDF 物件數、候選數、處理時間與程序記憶體各有上限，既有文件結構及匯出檢查繼續適用。
 - **驗證**　Linux 自動測試 63 項通過、1 項 Windows 專屬測試跳過。驗證 80 MiB 匯入及輸出、120 頁匯入及超限拒絕，另以同一份 80 MiB、120 頁的合成檔驗證匯入與 120 頁輸出。GUI 自我測試顯示 1.1.1、5 頁、20 筆候選及批次操作通過。[Windows 建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/workflows/windows.yml)
 
 ## v1.1.0 批次複核歷史紀錄
@@ -63,7 +70,7 @@
 3. **完整 Windows 驗收**　完成乾淨 Windows 10／11 x64 標準帳戶、斷網與程序網路監測。補驗姓名及機構人工補查、框選、代碼替換、重疊、覆寫防護、例外 PDF、加密代碼庫及重開等未測項目。[Windows 驗收表](docs/windows-acceptance.md)
 4. **正式發行準備**　核對實際收錄的 DLL、第三方聲明及對應原始碼。將完整驗收的 ZIP、對應原始碼及雜湊依核准的發行流程保存。[第三方聲明](THIRD_PARTY_NOTICES.md) · [建置與發行](docs/build-and-release.md)
 
-目前處理可抽取文字的 PDF，掃描件無 OCR，Word 及 Excel 功能列在後續階段。候選版的規則和人工複核提供去識別化輔助，正式使用或分享前仍需社工及機構審查。[限制與個資處理](docs/limitations.md)
+一般匯出處理可擷取文字的 PDF。符合條件的原始 PDF 可選擇圖片型匯出。掃描件無 OCR，Word 及 Excel 功能列在後續階段。候選版的規則和人工複核提供去識別化輔助，正式使用或分享前仍需社工及機構審查。[限制與個資處理](docs/limitations.md)
 
 ## 外部服務、環境變數與部署
 
@@ -87,4 +94,4 @@ Linux 自我測試的合成樣本應顯示 5 頁、20 筆候選。確認測試�
 
 ## 下一階段建議
 
-以合成 PDF 核對 v1.1.1 的 80 MiB 匯入及輸出上限、120 頁匯入上限及超限處理。使用新候選 ZIP 在 Windows 實機複驗姓名候選、圖片定位，以及有特殊結構時的複核操作與匯出限制。再對照實機清單完成前次另存與來源旗標等剩餘驗收。將提交、測試條件、結果和產物雜湊更新到本文件及驗收紀錄。
+以合成 PDF 驗證圖片型匯出的適用條件、框選像素移除、一般匯出及禁止匯出情境。使用新候選 ZIP 在 Windows 實機複驗逐頁操作、前後比對及另存。再對照實機清單完成前次另存與來源旗標等剩餘驗收。將提交、測試條件、結果和產物雜湊更新到本文件及驗收紀錄。

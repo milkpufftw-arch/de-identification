@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 
 import pymupdf as fitz
 from PySide6.QtCore import (
@@ -276,9 +277,9 @@ class ZoomControls(QWidget):
 
 
 class FinalPreview(QDialog):
-    def __init__(self, source, result, parent):
+    def __init__(self, source, result, parent, *, image_mode=False):
         super().__init__(parent)
-        self.setWindowTitle("確認處理前後內容")
+        self.setWindowTitle("確認圖片型 PDF 前後內容" if image_mode else "確認處理前後內容")
         self.resize(1220, 800)
         self.source = source
         self.output_doc = result
@@ -286,7 +287,12 @@ class FinalPreview(QDialog):
         self.page = 0
 
         layout = QVBoxLayout(self)
-        heading = QLabel("重新檢查已通過。請核對左側原始頁面與右側輸出頁面，逐頁確認後才能另存。")
+        heading = QLabel(
+            "請逐頁放大比對，確認要移除的內容已完整遮蔽，其他內容仍可閱讀。"
+            "未遮蔽的文字、照片仍會留在圖片中。輸出文字無法選取或搜尋，程式不執行 OCR。"
+            if image_mode else
+            "重新檢查已通過。請核對左側原始頁面與右側輸出頁面，逐頁確認後才能另存。"
+        )
         heading.setWordWrap(True)
         layout.addWidget(heading)
         split = QSplitter()
@@ -294,8 +300,9 @@ class FinalPreview(QDialog):
         self.right = PageView()
         self.left_zoom = ZoomControls(self.left)
         self.right_zoom = ZoomControls(self.right)
+        output_title = "圖片型 PDF 頁面" if image_mode else "輸出頁面"
         for title, view, zoom in (
-            ("原始頁面", self.left, self.left_zoom), ("輸出頁面", self.right, self.right_zoom)
+            ("原始頁面", self.left, self.left_zoom), (output_title, self.right, self.right_zoom)
         ):
             panel = QWidget()
             pane = QVBoxLayout(panel)
@@ -311,7 +318,7 @@ class FinalPreview(QDialog):
         self.next = QPushButton("下一頁")
         self.label = QLabel()
         self.check = QCheckBox("本頁輸出已確認")
-        self.save = QPushButton("⑤ 另存新檔")
+        self.save = QPushButton("⑤ 另存圖片型 PDF" if image_mode else "⑤ 另存新檔")
         self.save.setEnabled(False)
         for control in (self.prev, self.label, self.next, self.check, self.save):
             row.addWidget(control)
@@ -399,11 +406,14 @@ class Window(QMainWindow):
         layout.addWidget(split, 1)
 
         self.export_btn = QPushButton("④ 產生預覽與重新檢查")
+        self.image_export_btn = QPushButton("④ 產生圖片型 PDF 預覽與重新檢查")
         layout.addWidget(self.export_btn)
+        layout.addWidget(self.image_export_btn)
         self.open_btn.clicked.connect(self.open_file)
         self.vault_btn.clicked.connect(self.open_vault)
         self.lock_btn.clicked.connect(self.lock_vault)
         self.export_btn.clicked.connect(self.export)
+        self.image_export_btn.clicked.connect(lambda: self.export(image_mode=True))
         self.refresh_controls()
 
         self.setStyleSheet(
@@ -452,9 +462,9 @@ class Window(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.addWidget(QLabel("② 規則掃描與候選清單"))
-        legend = QLabel("藍框：目前選取　橘色：待審　紅色：移除／替換　綠色：保留。日期與敏感詞僅供複核。")
-        legend.setWordWrap(True)
-        layout.addWidget(legend)
+        self.candidate_legend = QLabel()
+        self.candidate_legend.setWordWrap(True)
+        layout.addWidget(self.candidate_legend)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["頁", "類型", "判讀", "原文／區域", "狀態"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -560,7 +570,12 @@ class Window(QMainWindow):
         dialog.setWindowTitle("PDF 匯出限制")
         dialog.resize(540, 280)
         layout = QVBoxLayout(dialog)
-        details = QPlainTextEdit("\n".join(self.session.blockers))
+        lines = ["一般 PDF", *self.session.blockers]
+        if self.session.image_blockers:
+            lines.extend(("", "圖片型 PDF", *self.session.image_blockers))
+        else:
+            lines.extend(("", "可選擇圖片型 PDF。輸出文字無法選取或搜尋。"))
+        details = QPlainTextEdit("\n".join(lines))
         details.setAccessibleName("PDF 匯出限制")
         details.setReadOnly(True)
         layout.addWidget(details)
@@ -648,10 +663,19 @@ class Window(QMainWindow):
         page = self.session.doc[self.page]
         return page.rotation == 0 and page.cropbox == page.mediabox
 
+    def image_export_available(self):
+        return bool(self.session and self.session.blockers and not self.session.image_blockers)
+
+    def decision_label(self, state):
+        if state == "remove" and self.image_export_available():
+            return "移除"
+        return DECISIONS[state]
+
     def refresh_controls(self):
         has_session = self.session is not None
         blocked = has_session and bool(self.session.blockers)
         can_export = has_session and not blocked
+        image_available = self.image_export_available()
         rows = self.selected_rows()
         row = self.selected_row()
         selected = has_session and bool(rows)
@@ -663,8 +687,14 @@ class Window(QMainWindow):
         for control in (self.page_check, self.term, self.add_btn):
             control.setEnabled(has_session)
         self.page_check.setText("本頁可見內容已複核" if blocked else "本頁全文已複核")
-        for control in (self.replacement, self.reason, self.accept_btn, self.keep_btn, self.reset_btn):
+        for control in (self.reason, self.accept_btn, self.keep_btn, self.reset_btn):
             control.setEnabled(selected)
+        self.replacement.setEnabled(selected and not image_available)
+        removal_label = self.decision_label("remove")
+        self.accept_btn.setText(f"接受{removal_label}")
+        self.candidate_legend.setText(
+            f"藍框：目前選取　橘色：待審　紅色：{removal_label}　綠色：保留。日期與敏感詞僅供複核。"
+        )
         self.select_all_btn.setEnabled(has_session and bool(self.session.findings))
         self.clear_selection_btn.setEnabled(selected)
         if selected:
@@ -674,6 +704,8 @@ class Window(QMainWindow):
             self.selection_status.setText("尚未選取候選。")
         multiple = len(rows) > 1
         self.replacement.setPlaceholderText(
+            "圖片型 PDF 僅支援移除範圍。"
+            if image_available else
             "共用替換文字，套用所有選取項目；留空即移除。"
             if multiple else "替換文字，例如 P001。留空即移除。"
         )
@@ -681,7 +713,10 @@ class Window(QMainWindow):
             "共用保留理由，套用所有選取項目；報告不會收錄。"
             if multiple else "保留理由僅供本次審核，報告不會收錄"
         )
-        self.accept_btn.setToolTip("替換文字會共用於全部選取項目；留空會移除選取範圍。")
+        self.accept_btn.setToolTip(
+            "遮蔽全部選取項目對應的範圍。"
+            if image_available else "替換文字會共用於全部選取項目；留空會移除選取範圍。"
+        )
         self.keep_btn.setToolTip("全部選取項目會使用同一個保留理由。")
         self.lock_btn.setEnabled(self.vault is not None)
         self.code_btn.setEnabled(
@@ -690,24 +725,35 @@ class Window(QMainWindow):
         )
         self.prev.setEnabled(has_session and self.page > 0)
         self.next.setEnabled(has_session and self.page + 1 < len(self.session.doc))
-        self.blockers_btn.setVisible(has_session and len(self.session.blockers) > 1)
+        self.blockers_btn.setVisible(blocked)
+        self.export_btn.setVisible(not image_available)
         self.export_btn.setEnabled(False)
+        self.image_export_btn.setVisible(image_available)
+        self.image_export_btn.setEnabled(False)
         if not has_session:
             return
         session = self.session
         n_pages = len(session.doc)
         pending = sum(finding.decision == "pending" for finding in session.findings)
         reviewed = len(session.page_reviewed)
-        self.export_btn.setEnabled(can_export and pending == 0 and reviewed == n_pages)
+        all_reviewed = pending == 0 and reviewed == n_pages
+        self.export_btn.setEnabled(can_export and all_reviewed)
+        self.image_export_btn.setEnabled(image_available and all_reviewed)
         review_label = "可見內容已複核" if blocked else "全文已複核"
         summary = (
             f"共 {n_pages} 頁、{len(session.findings)} 項候選，尚有 {pending} 項待審。"
             f"{review_label} {reviewed} / {n_pages} 頁。"
         )
-        if session.blockers:
+        if image_available:
             summary = (
-                "此 PDF 可複核／不能匯出。複核決定僅保留於本次開啟，如需匯出，請改用支援的 PDF。\n"
+                "無法匯出一般 PDF，可另存圖片型 PDF。請逐頁查看可見內容並框選要移除的區域。"
+                "輸出文字無法選取或搜尋，也不提供 OCR 或代碼替換。\n"
                 f"{session.blockers[0]}\n{summary}"
+            )
+        elif blocked:
+            summary = (
+                "此 PDF 可複核／不能匯出。複核決定僅保留於本次開啟。\n"
+                f"{session.image_blockers[0]}\n{summary}"
             )
         self.status.setText(summary)
 
@@ -728,7 +774,7 @@ class Window(QMainWindow):
                     finding.kind,
                     finding.confidence,
                     description,
-                    DECISIONS[finding.decision],
+                    self.decision_label(finding.decision),
                 )
                 for column, field in enumerate(fields):
                     item = QTableWidgetItem(field)
@@ -796,7 +842,8 @@ class Window(QMainWindow):
         if not self.page_supports_regions():
             details.append(REGION_LIMIT)
         elif finding.kind == "圖片待審":
-            details.append("移除／替換會處理整個圖片框內的內容。如需處理局部，請在該處框選。")
+            action = self.decision_label("remove")
+            details.append(f"{action}會處理整個圖片框內的內容。如需處理局部，請在該處框選。")
         self.original.setPlainText("\n".join(details))
         replacements = {self.session.findings[index].replacement for index in rows}
         reasons = {self.session.findings[index].reason for index in rows}
@@ -811,8 +858,9 @@ class Window(QMainWindow):
 
         def action():
             try:
+                replacement = "" if self.image_export_available() else self.replacement.text()
                 count = self.session.decide_many(
-                    rows, state, self.replacement.text(), self.reason.text()
+                    rows, state, replacement, self.reason.text()
                 )
             except ReviewError as error:
                 if len(rows) > 1:
@@ -820,7 +868,9 @@ class Window(QMainWindow):
                 raise
             self.refresh_table()
             self.select()
-            self.search_status.setText(f"已將 {count} 筆設為「{DECISIONS[state]}」。請重新確認相關頁面。")
+            self.search_status.setText(
+                f"已將 {count} 筆設為「{self.decision_label(state)}」。請重新確認相關頁面。"
+            )
             self.search_status.show()
 
         self.guarded(action)
@@ -939,8 +989,8 @@ class Window(QMainWindow):
         ) == QMessageBox.StandardButton.Yes:
             self.guarded(lambda: self.replacement.setText(self.vault.code(finding.text)))
 
-    def _export_suggestion(self):
-        filename = "去識別化文件_001.pdf"
+    def _export_suggestion(self, *, image_mode=False):
+        filename = "去識別化文件_圖片型_001.pdf" if image_mode else "去識別化文件_001.pdf"
         locations = QStandardPaths.StandardLocation
         for location in (locations.DocumentsLocation, locations.DesktopLocation, locations.HomeLocation):
             candidate = Path(QStandardPaths.writableLocation(location))
@@ -966,16 +1016,18 @@ class Window(QMainWindow):
                 pass
         raise ReviewError("找不到可瀏覽的本機磁碟。請確認本機磁碟可用後再試一次。")
 
-    def export(self):
+    def export(self, *, image_mode=False):
         if not self.session:
             return
 
         def action():
+            if image_mode and not self.image_export_available():
+                raise ReviewError("此文件未提供圖片型 PDF 匯出。")
             with pdf_operation():
-                data, report = self.session.build()
+                data, report = self.session.build(image_mode=image_mode)
                 result = fitz.open(stream=data, filetype="pdf")
             with result:
-                preview = FinalPreview(self.session.doc, result, self)
+                preview = FinalPreview(self.session.doc, result, self, image_mode=image_mode)
                 try:
                     accepted = preview.exec() == QDialog.DialogCode.Accepted
                 finally:
@@ -983,7 +1035,8 @@ class Window(QMainWindow):
             if not accepted:
                 return
             path, _ = QFileDialog.getSaveFileName(
-                self, "另存本機新檔", self._export_suggestion(), "PDF 文件 (*.pdf)",
+                self, "另存圖片型 PDF" if image_mode else "另存本機新檔",
+                self._export_suggestion(image_mode=image_mode), "PDF 文件 (*.pdf)",
                 options=FILE_DIALOG_OPTIONS,
             )
             if not path:
@@ -997,12 +1050,13 @@ class Window(QMainWindow):
             if path.parent in self.vault_folders:
                 raise ReviewError("請選擇與加密代碼庫不同的輸出資料夾。")
             with pdf_operation():
-                self.session.ready()
+                self.session.ready(image_mode=image_mode)
             report["final_pages_reviewed"] = True
             save_reviewed(data, report, path, self.session.path)
+            output_name = "圖片型 PDF" if image_mode else "新 PDF"
             QMessageBox.information(
                 self, "已另存",
-                "已另存新 PDF 與不含原文的 JSON 檢核報告。"
+                f"已另存{output_name}與不含原文的 JSON 檢核報告。"
                 "提供給第三方前，仍須由社工及機構審核。",
             )
 
@@ -1016,13 +1070,47 @@ class Window(QMainWindow):
         event.accept()
 
 
+def _self_test_image_export(output):
+    with tempfile.TemporaryDirectory(dir=output) as folder:
+        path = Path(folder) / "synthetic-image.pdf"
+        area = fitz.Rect(20, 70, 120, 120)
+        size = fitz.IRect(0, 0, 8, 8)
+        image = fitz.Pixmap(fitz.csRGB, size, False)
+        image.clear_with(0)
+        mask = fitz.Pixmap(fitz.csGRAY, size, False)
+        mask.clear_with(128)
+        with fitz.open() as source:
+            page = source.new_page(width=240, height=160)
+            page.insert_text((20, 24), "Synthetic portable image test")
+            page.insert_text((20, 46), "Synthetic invisible text", render_mode=3)
+            page.insert_image(area, stream=image.tobytes("png"), mask=mask.tobytes("png"))
+            source.save(path)
+
+        with pdf_operation():
+            session = Session(path)
+            try:
+                if not session.blockers or session.image_blockers or len(session.findings) != 1:
+                    raise RuntimeError
+                session.decide(0, "remove")
+                session.page_reviewed.add(0)
+                data, _ = session.build(image_mode=True)
+                with fitz.open(stream=data, filetype="pdf") as result:
+                    page = result[0]
+                    if page.get_text() or len(page.get_images()) != 1:
+                        raise RuntimeError
+                    if page.get_pixmap().pixel(70, 95) != (255, 255, 255):
+                        raise RuntimeError
+            finally:
+                session.close()
+
+
 def self_test(app, window, sample_path, output_path):
     """Exercise the real window with the release's synthetic sample."""
     output = local_path(output_path)
     output.mkdir(parents=True, exist_ok=True)
     report = {
         "status": "failed", "version": VERSION,
-        "scope": "synthetic PDF import and single/batch desktop review controls",
+        "scope": "synthetic PDF import, batch desktop review controls, and image export",
     }
     if any(output.iterdir()):
         return 1
@@ -1063,7 +1151,11 @@ def self_test(app, window, sample_path, output_path):
             raise RuntimeError
         if not window.grab().save(str(output / "packaged_ui.png")):
             raise RuntimeError
-        report.update(status="passed", pages=pages, findings=findings, batch_review_controls=True)
+        _self_test_image_export(output)
+        report.update(
+            status="passed", pages=pages, findings=findings,
+            batch_review_controls=True, image_export=True,
+        )
     except Exception:
         report["error_code"] = "E-SELF-TEST"
     (output / "result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

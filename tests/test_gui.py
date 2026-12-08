@@ -280,7 +280,7 @@ class DesktopReviewTests(unittest.TestCase):
         self.assertEqual(self.window.session.page_reviewed, {0, 1})
         self.assertEqual(self.window.selected_rows(), selected)
 
-    def test_batch_review_of_masked_pdf_cannot_enable_export(self):
+    def test_batch_review_of_masked_pdf_enables_only_image_export(self):
         source = self.folder / "synthetic-batch-masked.pdf"
         image_size = fitz.IRect(0, 0, 8, 8)
         image = fitz.Pixmap(fitz.csRGB, image_size, False)
@@ -299,15 +299,22 @@ class DesktopReviewTests(unittest.TestCase):
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         self.window.load(source)
         self.assertTrue(self.window.session.blockers)
+        self.assertFalse(self.window.session.image_blockers)
+        self.assertTrue(self.window.image_export_btn.isVisible())
+        self.assertFalse(self.window.image_export_btn.isEnabled())
         self.window.select_all_btn.click()
+        self.assertFalse(self.window.replacement.isEnabled())
+        self.assertEqual(self.window.accept_btn.text(), "接受移除")
         self.window.reason.setText("合成圖片共同保留說明")
         self.window.keep_btn.click()
         self.assertTrue(all(finding.decision == "keep" for finding in self.window.session.findings))
         self.window.page_check.click()
+        self.assertFalse(self.window.image_export_btn.isEnabled())
         self.window.next.click()
         self.window.page_check.click()
         self.assertEqual(self.window.session.page_reviewed, {0, 1})
         self.assertFalse(self.window.export_btn.isEnabled())
+        self.assertTrue(self.window.image_export_btn.isEnabled())
         with (
             patch.object(FinalPreview, "exec") as preview,
             patch.object(QFileDialog, "getSaveFileName") as save,
@@ -317,6 +324,108 @@ class DesktopReviewTests(unittest.TestCase):
         save.assert_not_called()
         self.assertIn("透明遮罩", self.window.error.call_args.args[0])
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
+
+    def test_masked_pdf_with_hidden_text_must_confirm_image_preview_before_save(self):
+        source = self.folder / "synthetic-masked-hidden.pdf"
+        with fitz.open() as document:
+            page = document.new_page(width=260, height=260)
+            image_size = fitz.IRect(0, 0, 8, 8)
+            image = fitz.Pixmap(fitz.csRGB, image_size, False)
+            image.clear_with(50)
+            mask = fitz.Pixmap(fitz.csGRAY, image_size, False)
+            mask.clear_with(128)
+            page.insert_image(
+                page.rect,
+                stream=image.tobytes("png"), mask=mask.tobytes("png"),
+                keep_proportion=False,
+            )
+            page.insert_text((25, 30), "Fictional training sample with a visible image.")
+            page.insert_text((25, 65), "Hidden fictional text", render_mode=3)
+            document.new_page(width=260, height=260).insert_text(
+                (25, 30), "Second page of the fictional training sample."
+            )
+            document.save(source)
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.window.load(source)
+        self.assertFalse(self.window.export_btn.isEnabled())
+        self.assertTrue(self.window.image_export_btn.isVisible())
+        self.assertIn("無法選取或搜尋", self.window.status.text())
+        self.assertIn("Hidden fictional text", self.window.session.doc[0].get_text())
+
+        destination = self.folder / "reviewed-image.pdf"
+        self.window.table.setCurrentCell(0, 0)
+        self.window.reason.setText("保留圖片其餘內容")
+        self.window.keep_btn.click()
+        self.window.view.region.emit([90, 130, 140, 165])
+        self.window.accept_btn.click()
+        self.assertFalse(self.window.image_export_btn.isEnabled())
+        self.window.page_check.click()
+        self.assertFalse(self.window.image_export_btn.isEnabled())
+        self.window.next.click()
+        self.window.page_check.click()
+        self.assertTrue(self.window.image_export_btn.isEnabled())
+
+        def cancel_preview(preview):
+            self.assertIn("圖片型 PDF", preview.windowTitle())
+            self.assertFalse(preview.save.isEnabled())
+            preview.accept()
+            return preview.result()
+
+        with (
+            patch.object(FinalPreview, "exec", new=cancel_preview),
+            patch.object(QFileDialog, "getSaveFileName") as save,
+        ):
+            self.window.image_export_btn.click()
+        save.assert_not_called()
+        self.assertFalse(destination.exists())
+
+        def finish_preview(preview):
+            self.assertEqual(preview.save.text(), "⑤ 另存圖片型 PDF")
+            self.assertEqual(preview.output_doc[0].get_text(), "")
+            preview.check.click()
+            self.assertFalse(preview.save.isEnabled())
+            preview.next.click()
+            preview.check.click()
+            self.assertTrue(preview.save.isEnabled())
+            preview.save.click()
+            return preview.result()
+
+        with (
+            patch.object(FinalPreview, "exec", new=finish_preview),
+            patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "")) as save,
+            patch.object(QMessageBox, "information"),
+        ):
+            self.window.image_export_btn.click()
+        self.window.error.assert_not_called()
+        self.assertEqual(Path(save.call_args.args[2]).name, "去識別化文件_圖片型_001.pdf")
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_hash)
+        with fitz.open(destination) as document:
+            page = document[0]
+            self.assertEqual(page.get_text(), "")
+            pixmap = page.get_pixmap()
+            self.assertEqual(pixmap.pixel(120, 145), (255, 255, 255))
+            self.assertNotEqual(pixmap.pixel(30, 145), (255, 255, 255))
+        report = json.loads(destination.with_suffix(".report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["final_pages_reviewed"])
+        self.assertEqual(report["export_mode"], "image")
+
+    def test_layered_pdf_does_not_offer_image_export(self):
+        source = self.folder / "synthetic-layered.pdf"
+        with fitz.open(self.source) as document:
+            document.add_ocg("Fictional layer")
+            document.save(source)
+        self.window.load(source)
+        self.assertFalse(self.window.image_export_btn.isVisible())
+        self.assertFalse(self.window.export_btn.isEnabled())
+        self.assertIn("圖層", self.window.status.text())
+        with (
+            patch.object(FinalPreview, "exec") as preview,
+            patch.object(QFileDialog, "getSaveFileName") as save,
+        ):
+            self.window.export(image_mode=True)
+        preview.assert_not_called()
+        save.assert_not_called()
+        self.window.error.assert_called_once()
 
     def test_whole_document_search_and_decision_reopen_page_review(self):
         self.window.page_check.click()
@@ -636,7 +745,7 @@ class DesktopReviewTests(unittest.TestCase):
         view = self.window.view
         viewport = view.viewport()
         self.assertTrue(any("透明遮罩" in blocker for blocker in session.blockers))
-        self.assertIn("可複核／不能匯出", self.window.status.text())
+        self.assertIn("無法匯出一般 PDF，可另存圖片型 PDF", self.window.status.text())
         self.assertIn("透明遮罩", self.window.status.text())
         self.assertTrue(self.window.manual.isEnabled())
         self.assertTrue(self.window.term.isEnabled())
@@ -747,10 +856,16 @@ class DesktopReviewTests(unittest.TestCase):
                 self.window.load(source)
                 self.app.processEvents()
                 self.assertTrue(self.window.blockers_btn.isVisible())
+                self.assertFalse(self.window.image_export_btn.isVisible())
+                self.assertTrue(self.window.session.image_blockers)
 
                 def inspect_blockers(dialog):
                     details = dialog.findChild(QPlainTextEdit)
-                    self.assertEqual(details.toPlainText().splitlines(), self.window.session.blockers)
+                    lines = details.toPlainText().splitlines()
+                    self.assertEqual(lines[0], "一般 PDF")
+                    self.assertIn("圖片型 PDF", lines)
+                    for blocker in self.window.session.blockers + self.window.session.image_blockers:
+                        self.assertIn(blocker, lines)
 
                 with patch.object(QDialog, "exec", new=inspect_blockers):
                     self.window.blockers_btn.click()
@@ -775,6 +890,7 @@ class DesktopReviewTests(unittest.TestCase):
 
     def test_export_requires_visual_confirmation_and_redacts_underlying_text(self):
         source_hash = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        self.assertFalse(self.window.image_export_btn.isVisible())
         phone_rows = [
             row for row, finding in enumerate(self.window.session.findings)
             if finding.text == PHONE

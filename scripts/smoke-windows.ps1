@@ -68,10 +68,11 @@ try {
     if ($Process.ExitCode -ne 0) { throw "Portable executable exited with code $($Process.ExitCode)." }
     $Result = Get-Content -LiteralPath (Join-Path $Results 'result.json') -Raw | ConvertFrom-Json
     $Screenshot = Get-Item -LiteralPath (Join-Path $Results 'packaged_ui.png')
-    if ($Result.status -ne 'passed' -or $Result.pages -ne 5 -or $Result.findings -lt 1 -or $Screenshot.Length -eq 0) {
+    if ($Result.status -ne 'passed' -or $Result.pages -ne 5 -or $Result.findings -lt 1 -or
+        $Result.image_export -ne $true -or $Screenshot.Length -eq 0) {
         throw 'Portable executable did not complete the expected PDF review smoke test.'
     }
-    Write-Output "Portable EXE smoke passed: $($Result.pages) pages, $($Result.findings) findings."
+    Write-Output "Portable EXE smoke passed: $($Result.pages) pages, $($Result.findings) findings, image export verified."
     if ($Isolated) { Write-Output 'Temporary inbound and outbound firewall rules were active during this run.' }
 }
 finally {

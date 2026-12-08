@@ -10,7 +10,7 @@ import sys
 import zipfile
 
 NAME = "SocialWorkPrivacyTool"
-VERSION = "v1.1.1"
+VERSION = "v1.2.0"
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_FILES = (
     ".gitignore", "AGENTS.md", "PROJECT_STATUS.md", ".env.example",
