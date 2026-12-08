@@ -6,30 +6,30 @@
 
 ## Windows 10／11 x64 使用方式
 
-1. 目前提供 **v1.1.0 批次複核候選版**，可從 [GitHub Actions 建置結果](https://github.com/milkpufftw-arch/de-identification/actions/runs/47743607751#artifacts) 的 `Windows-x64-portable-candidate` 下載。外層 ZIP 包含 `SocialWorkPrivacyTool-Windows-x64-v1.1.0-test.zip`、`SocialWorkPrivacyTool-Source-v1.1.0.zip` 與 `SHA256SUMS.txt`；請再完整解壓 Windows ZIP。Actions 檔案有保留期限；目前尚無正式 Release。正式發行後會在 [GitHub Releases](https://github.com/milkpufftw-arch/de-identification/releases) 提供正式 ZIP 與同版雜湊。
+1. **v1.1.1 候選版**建置成功後，從對應建置的 `Windows-x64-portable-candidate` 下載。外層 ZIP 包含 `SocialWorkPrivacyTool-Windows-x64-v1.1.1-test.zip`、`SocialWorkPrivacyTool-Source-v1.1.1.zip` 與 `SHA256SUMS.txt`。請再完整解壓 Windows ZIP。Actions 檔案有保留期限，目前尚無正式發行檔。[GitHub Actions 建置紀錄](https://github.com/milkpufftw-arch/de-identification/actions/workflows/windows.yml) · [GitHub Releases](https://github.com/milkpufftw-arch/de-identification/releases)
 2. 對 ZIP 按滑鼠右鍵，選「解壓縮全部」。保留解壓後的完整資料夾，包含執行檔旁的 `_internal`。
 3. 在解壓後的資料夾雙擊 `SocialWorkPrivacyTool.exe`。設計供標準帳戶開啟，使用端無須安裝 Python 或額外工具。可用附帶的 `samples/synthetic_test.pdf` 練習。
 4. 若未簽章程式觸發 Windows 防護或機構限制，先停止執行，將發行頁及 SHA-256 交由資訊人員確認，並遵循機構政策。
 
 SHA-256 可請資訊人員使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 檢查。候選包應與同次 Actions 的 `SHA256SUMS.txt` 及建置摘要一致；正式版應與同版發行頁公布的值一致。
 
-v1.1.0 的 Windows CI 共 61 項測試，**60 項通過、1 項 Linux 專用測試跳過**；建置、解壓 EXE 自測及防火牆封鎖下的 EXE 自測均通過。本機核對 ZIP 雜湊、完整解壓後的 256 個檔案與打包自測也通過。[本次驗證範圍及 SHA-256](docs/batch-review-2026-12-07.md)
+2026-12-07 的 v1.1.0 歷史驗證中，Windows CI 共 61 項測試，**60 項通過、1 項 Linux 專用測試跳過**；建置、解壓 EXE 自測及防火牆封鎖下的 EXE 自測均通過。本機核對 ZIP 雜湊、完整解壓後的 256 個檔案與打包自測也通過。[v1.1.0 驗證範圍及 SHA-256](docs/batch-review-2026-12-07.md)
 
-2026-11-27 的 [Windows 候選包實機驗收紀錄](docs/windows-acceptance-2026-11-27.md) 為舊版歷史結果，共記錄 **19 項通過、2 項失敗、12 項未測**。該次已完成合成 PDF 匯入、候選決策、預覽、另存與原檔雜湊檢查。標準帳戶、乾淨環境、斷網及完整網路監測等項目仍待補驗；不能將歷史互動結果視為 v1.1.0 已完成全部驗收。[專案交接](PROJECT_STATUS.md)
+2026-11-27 的 [Windows 候選包實機驗收紀錄](docs/windows-acceptance-2026-11-27.md) 為舊版歷史結果，共記錄 **19 項通過、2 項失敗、12 項未測**。該次已完成合成 PDF 匯入、候選決策、預覽、另存與原檔雜湊檢查。標準帳戶、乾淨環境、斷網及完整網路監測等項目仍待以新版驗收。[專案交接](PROJECT_STATUS.md)
 
 ## 五個步驟
 
 頁面預設以 125% 顯示。字太小時，可用頁面上方的「＋／−」或倍率選單調整至 50%～400%，放大後用水平及垂直捲軸查看其他位置。「符合寬度」可恢復整頁寬度檢視。人工選取倍率會在切頁與切換候選後保留；最後的原始／輸出比對畫面也各有縮放控制。放大會重新渲染 PDF，並依螢幕密度增加細節；來源本身已模糊的掃描圖片仍受原始品質限制。
 
-1. **匯入 PDF**。原檔以唯讀方式開啟。
+1. **匯入 PDF**。容量上限 80 MiB，頁數上限 120 頁。原檔以唯讀方式開啟。
 2. **檢視規則候選**。匯入時掃描電話、電子郵件、證號、日期、地址線索、識別碼與敏感詞。可擷取且有姓名或人員欄位提示的文字，也可能列為「姓名線索」供人工複核。格式符合只表示符合本程式的格式條件，仍須判斷是否應移除。
 3. **人工補充與審核**。點右側候選會切到對應頁面，用強調框標示可定位的區域。點圖片候選可據此找到要檢查的圖片。圖片內的字需要看畫面，仍可搜尋可擷取的姓名、別名、學校、機構及地點，或框選難以搜尋的區域。每筆候選可移除、換成簡短代碼，或填寫理由後保留。重疊時先調整處理範圍，讓同一內容只經過一次移除或替換。完成候選決策後，檢查每頁全文，並在各頁勾選「本頁全文已複核」。新增候選、框選或修改候選決定，會取消受影響頁先前的全文確認，須重新檢查並勾選。
 4. **產生預覽與重新檢查**。程式重建 PDF 並重新掃描。逐頁比對原文與處理後的畫面，核對文字與圖像，再勾選每頁輸出已確認。
-5. **另存新檔**。先選擇可寫入的本機資料夾，例如桌面或文件，再採用新的中性檔名。程式在同一資料夾另存 PDF 與 `.report.json` 檢核報告。報告提供處理統計與輸出雜湊，供內部追蹤。社工及機構應按用途確認檔案是否適合分享。
+5. **另存新檔**。輸出 PDF 上限 80 MiB。先選擇可寫入的本機資料夾，例如桌面或文件，再採用新的中性檔名。程式在同一資料夾另存 PDF 與 `.report.json` 檢核報告。報告提供處理統計與輸出雜湊，供內部追蹤。社工及機構應按用途確認檔案是否適合分享。
 
 如需跨次使用一致人物代碼，可選擇建立本機加密代碼庫。請用獨立資料夾保管代碼庫與密碼，分享時只拿經機構審查的輸出檔。
 
-## 多筆選取與批次處理（1.1.0 候選版）
+## 多筆選取與批次處理
 
 右側候選清單可一次選取多筆，再按下方的處理按鈕：
 
@@ -66,7 +66,7 @@ v1.1.0 的 Windows CI 共 61 項測試，**60 項通過、1 項 Linux 專用測�
 
 ## 支援範圍與問題回報
 
-本版處理可抽取文字的 PDF。掃描頁沒有 OCR。遇到加密、簽章、表單、圖層等結構時，請依畫面提示處理。Word 及 Excel 功能留待後續階段。回報請提供版本、Windows 版本、操作步驟、畫面上的錯誤代碼，以及以虛構資料重現的結果。
+本版處理可抽取文字的 PDF。除了檔案大小和頁數，程式也會檢查頁面尺寸、文字量、圖像像素、PDF 物件數、候選數、處理時間及記憶體。掃描頁沒有 OCR。遇到加密、簽章、表單、圖層等結構時，請依畫面提示處理。Word 及 Excel 功能留待後續階段。回報請提供版本、Windows 版本、操作步驟、畫面上的錯誤代碼，以及以虛構資料重現的結果。
 
 - [限制與個資處理](docs/limitations.md)
 - [合成樣本漏判與誤判紀錄](docs/detection-record.md)

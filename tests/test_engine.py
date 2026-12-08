@@ -15,6 +15,13 @@ from pypdf.generic import NullObject
 from engine import ReviewError, Session, save_reviewed
 
 
+def pad_before_startxref(data, size):
+    # PDF whitespace here increases the file size without moving any xref offsets.
+    prefix, marker, trailer = data.rpartition(b"\nstartxref\n")
+    assert marker and size >= len(data)
+    return b"".join((prefix, bytes(size - len(data)), marker, trailer))
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -590,14 +597,52 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ReviewError):
             session.build()
 
-    def test_invalid_header_and_file_limit_block(self):
+    def test_invalid_header_blocks(self):
         invalid = self.root / "invalid.pdf"
         invalid.write_bytes(b"not a PDF")
         with self.assertRaisesRegex(ReviewError, "不是支援"):
             self.session(invalid)
-        with patch("engine.MAX_FILE_BYTES", 100):
-            with self.assertRaisesRegex(ReviewError, "40 MiB"):
-                self.session()
+
+    def test_import_accepts_80_mib_and_rejects_an_extra_byte(self):
+        source = self.root / "size-boundary.pdf"
+        source.write_bytes(pad_before_startxref(self.source.read_bytes(), 80 * 1024 * 1024))
+        session = self.session(source)
+        self.assertEqual(len(session.doc), 1)
+        with source.open("ab") as file:
+            file.write(b"\n")
+        with self.assertRaisesRegex(ReviewError, "80 MiB"):
+            self.session(source)
+
+    def test_import_accepts_120_pages_and_rejects_page_121(self):
+        source = self.root / "pages-boundary.pdf"
+        with fitz.open() as document:
+            for _ in range(120):
+                document.new_page().insert_text((50, 80), "Synthetic review content.")
+            document.save(source)
+            document.new_page().insert_text((50, 80), "Extra synthetic page.")
+            extra_page = self.root / "extra-page.pdf"
+            document.save(extra_page)
+        session = self.session(source)
+        self.assertEqual(len(session.doc), 120)
+        self.assertFalse(session.blockers)
+        session.page_reviewed.update(range(120))
+        output, report = session.build()
+        self.assertEqual(len(PdfReader(io.BytesIO(output)).pages), 120)
+        self.assertEqual(report["pages"], 120)
+        with self.assertRaisesRegex(ReviewError, "120 頁"):
+            self.session(extra_page)
+
+    def test_export_accepts_80_mib_and_rejects_an_extra_byte(self):
+        session = self.reviewed()
+        output, _ = session.build()
+        padded = pad_before_startxref(output, 80 * 1024 * 1024)
+        with patch.object(fitz.Document, "tobytes", return_value=padded):
+            data, report = session.build()
+        self.assertEqual(len(data), 83_886_080)
+        self.assertEqual(report["output_sha256"], hashlib.sha256(padded).hexdigest())
+        with patch.object(fitz.Document, "tobytes", return_value=padded + b"\n"):
+            with self.assertRaisesRegex(ReviewError, "輸出.*80 MiB"):
+                session.build()
 
     def test_object_page_character_and_time_limits(self):
         for limit, value, message in (
